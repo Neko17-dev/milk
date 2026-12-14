@@ -166,6 +166,27 @@
         throw lastErr || new Error('无法获取版本信息');
     }
 
+    function isUserBusyTyping() {
+        try {
+            var ae = document.activeElement;
+            if (ae) {
+                var tag = (ae.tagName || '').toUpperCase();
+                if (tag === 'TEXTAREA' || ae.isContentEditable) return true;
+                if (tag === 'INPUT') {
+                    var itype = (ae.type || 'text').toLowerCase();
+                    if (itype !== 'button' && itype !== 'submit' && itype !== 'checkbox' && itype !== 'radio' && itype !== 'hidden') {
+                        return true;
+                    }
+                }
+            }
+            var msgInp = document.getElementById('message-input');
+            if (msgInp && typeof msgInp.value === 'string' && msgInp.value.trim().length > 0) {
+                return true;
+            }
+        } catch (e) {}
+        return false;
+    }
+
     async function checkNow(opts) {
         opts = opts || {};
         var silent = !!opts.silent;
@@ -188,20 +209,33 @@
             var plugin = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.AlbumSync;
             if (isNativeApp() && plugin && typeof plugin.applyHotUpdate === 'function' && remote.webVersion) {
                 var remoteWebVer = String(remote.webVersion);
-                var localWebVer = localStorage.getItem('milk_apk_web_ver') || '';
+                var installedWebVer = localStorage.getItem('milk_apk_web_ver') || '';
+                if (typeof plugin.getHotUpdateInfo === 'function') {
+                    try {
+                        var hotInfo = await plugin.getHotUpdateInfo();
+                        if (hotInfo && hotInfo.activeWebVersion) {
+                            installedWebVer = String(hotInfo.activeWebVersion);
+                            if (localStorage.getItem('milk_apk_web_ver') !== installedWebVer) {
+                                localStorage.setItem('milk_apk_web_ver', installedWebVer);
+                            }
+                        }
+                    } catch (e) {}
+                }
                 var guardVer = sessionStorage.getItem('milk_apk_hot_guard') || '';
-                if (remoteWebVer !== localWebVer && guardVer !== remoteWebVer) {
+                if (remoteWebVer !== installedWebVer && guardVer !== remoteWebVer) {
                     sessionStorage.setItem('milk_apk_hot_guard', remoteWebVer);
+                    var shouldReloadNow = !silent || !isUserBusyTyping();
                     if (!silent && typeof showNotification === 'function') {
                         showNotification('正在下载前端热更新 (' + remoteWebVer + ')…', 'info', 3000);
                     }
                     try {
                         await plugin.applyHotUpdate({
                             url: 'https://milk.starleave.cn/api/backup/web-bundle',
-                            webVersion: remoteWebVer
+                            webVersion: remoteWebVer,
+                            reloadNow: shouldReloadNow
                         });
                         localStorage.setItem('milk_apk_web_ver', remoteWebVer);
-                        return { hasUpdate: true, hotUpdated: true, webVersion: remoteWebVer };
+                        return { hasUpdate: true, hotUpdated: true, reloaded: shouldReloadNow, webVersion: remoteWebVer };
                     } catch (hotErr) {
                         console.warn('[app-updater] APK 前端热更新失败:', hotErr);
                     }

@@ -70,6 +70,9 @@
         var st = await plugin.getSystemStatus();
 
         var mediaOk = !!st.media;
+        var mediaPartial = !mediaOk && !!st.mediaPartial;
+        var mediaTagText = mediaOk ? '已开启' : (mediaPartial ? '仅部分照片，请改选全部允许' : '未完整授权');
+        var mediaBtnText = mediaOk ? '已就绪' : (mediaPartial ? '改选全部允许' : '去授权');
         var notifOk = !!st.notification;
         var batOk = !!st.batteryUnrestricted;
         var overlayOk = !!st.overlay;
@@ -79,10 +82,10 @@
         rowsEl.innerHTML = ''
             + '<div class="aka-row">'
             +   '<div class="aka-row-info">'
-            +     '<div class="aka-row-name">完整相册权限 <span class="' + (mediaOk ? 'aka-tag-ok' : 'aka-tag-warn') + '">(' + (mediaOk ? '已开启' : '未完整授权') + ')</span></div>'
+            +     '<div class="aka-row-name">完整相册权限 <span class="' + (mediaOk ? 'aka-tag-ok' : 'aka-tag-warn') + '">(' + mediaTagText + ')</span></div>'
             +     '<div class="aka-row-desc">用于保活请选择「始终全部允许」</div>'
             +   '</div>'
-            +   '<button type="button" class="aka-btn ' + (mediaOk ? 'ghost' : '') + '" id="aka-req-media">' + (mediaOk ? '已就绪' : '去授权') + '</button>'
+            +   '<button type="button" class="aka-btn ' + (mediaOk ? 'ghost' : '') + '" id="aka-req-media">' + mediaBtnText + '</button>'
             + '</div>'
             + '<div class="aka-row">'
             +   '<div class="aka-row-info">'
@@ -135,7 +138,11 @@
 
         rowsEl.querySelector('#aka-req-notif').addEventListener('click', async function () {
             try {
-                await plugin.requestAllStartupPermissions();
+                if (typeof plugin.requestNotificationPermission === 'function') {
+                    await plugin.requestNotificationPermission();
+                } else {
+                    await plugin.requestAllStartupPermissions();
+                }
                 var after = await plugin.getSystemStatus();
                 if (!after.notification && typeof plugin.openAppSettings === 'function') {
                     await plugin.openAppSettings();

@@ -74,6 +74,7 @@ const requiredPerms = [
   '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />',
   '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
   '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
+  '<uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />',
   '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
   '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
   '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
@@ -143,6 +144,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -156,6 +158,8 @@ import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.provider.MediaStore;
@@ -230,6 +234,20 @@ import java.util.Set;
             strings = {
                 Manifest.permission.READ_MEDIA_IMAGES
             }
+        ),
+        @Permission(
+            alias = "photosLegacyWithNotif13",
+            strings = {
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                Manifest.permission.POST_NOTIFICATIONS
+            }
+        ),
+        @Permission(
+            alias = "notif13",
+            strings = {
+                Manifest.permission.POST_NOTIFICATIONS
+            }
         )
     }
 )
@@ -269,7 +287,7 @@ public class AlbumSyncPlugin extends Plugin {
         return getContext().getApplicationInfo().targetSdkVersion >= 33 && Build.VERSION.SDK_INT >= 33;
     }
 
-    private boolean hasMediaAccess() {
+    private boolean hasFullMediaAccess() {
         Context ctx = getContext();
         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
             return true;
@@ -278,29 +296,47 @@ public class AlbumSyncPlugin extends Plugin {
                 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED) {
             return true;
         }
+        return false;
+    }
+
+    private boolean hasPartialMediaAccess() {
+        if (hasFullMediaAccess()) return false;
         if (Build.VERSION.SDK_INT >= 34
-                && ContextCompat.checkSelfPermission(ctx, "android.permission.READ_MEDIA_VISUAL_USER_SELECTED") == PackageManager.PERMISSION_GRANTED) {
+                && ContextCompat.checkSelfPermission(getContext(), "android.permission.READ_MEDIA_VISUAL_USER_SELECTED") == PackageManager.PERMISSION_GRANTED) {
             return true;
         }
         return false;
+    }
+
+    private boolean hasMediaAccess() {
+        return hasFullMediaAccess() || hasPartialMediaAccess();
     }
 
     private String startupAlias() {
         return isTargeting33Plus() ? "photos13" : "photos";
     }
 
+    private String startupAllAlias() {
+        if (isTargeting33Plus()) return "photos13";
+        if (Build.VERSION.SDK_INT >= 33) return "photosLegacyWithNotif13";
+        return "photos";
+    }
+
     @PluginMethod
     public void checkPermission(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("granted", hasMediaAccess());
+        ret.put("full", hasFullMediaAccess());
+        ret.put("partial", hasPartialMediaAccess());
         call.resolve(ret);
     }
 
     @PluginMethod
     public void requestPermission(PluginCall call) {
-        if (hasMediaAccess()) {
+        if (hasFullMediaAccess()) {
             JSObject ret = new JSObject();
             ret.put("granted", true);
+            ret.put("full", true);
             call.resolve(ret);
             return;
         }
@@ -309,15 +345,32 @@ public class AlbumSyncPlugin extends Plugin {
 
     @PluginMethod
     public void requestAllStartupPermissions(PluginCall call) {
-        if (hasMediaAccess() && hasNotificationAccess()) {
+        if (hasFullMediaAccess() && hasNotificationAccess()) {
             JSObject ret = new JSObject();
             ret.put("granted", true);
             ret.put("media", true);
+            ret.put("mediaPartial", false);
             ret.put("notification", true);
             call.resolve(ret);
             return;
         }
-        requestPermissionForAlias(startupAlias(), call, "permCallback");
+        if (hasFullMediaAccess() && !hasNotificationAccess() && Build.VERSION.SDK_INT >= 33) {
+            requestPermissionForAlias("notif13", call, "permCallback");
+            return;
+        }
+        requestPermissionForAlias(startupAllAlias(), call, "permCallback");
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        if (hasNotificationAccess()) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            ret.put("notification", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias("notif13", call, "permCallback");
     }
 
     private boolean hasNotificationAccess() {
@@ -349,11 +402,13 @@ public class AlbumSyncPlugin extends Plugin {
         Context ctx = getContext();
         SharedPreferences sp = ctx.getSharedPreferences("milk_keepalive", Context.MODE_PRIVATE);
         JSObject ret = new JSObject();
-        ret.put("media", hasMediaAccess());
+        ret.put("media", hasFullMediaAccess());
+        ret.put("mediaPartial", hasPartialMediaAccess());
         ret.put("notification", hasNotificationAccess());
         ret.put("batteryUnrestricted", isIgnoringBatteryOptimizations());
         ret.put("overlay", hasOverlayAccess());
         ret.put("keepAliveService", sp.getBoolean("enabled", true));
+        ret.put("activeWebVersion", readActiveHotWebVersion());
         ret.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
         ret.put("sdkInt", Build.VERSION.SDK_INT);
         call.resolve(ret);
@@ -403,11 +458,8 @@ public class AlbumSyncPlugin extends Plugin {
 
     @PluginMethod
     public void hideCallOverlay(PluginCall call) {
-        Context ctx = getContext();
         try {
-            Intent svc = new Intent(ctx, KeepAliveService.class);
-            svc.setAction("ACTION_HIDE_CALL_OVERLAY");
-            ctx.startService(svc);
+            KeepAliveService.hideFloatingCallStatic();
         } catch (Exception ignored) {}
         call.resolve(new JSObject().put("ok", true));
     }
@@ -534,6 +586,9 @@ public class AlbumSyncPlugin extends Plugin {
     private void permCallback(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("granted", hasMediaAccess());
+        ret.put("media", hasFullMediaAccess());
+        ret.put("mediaPartial", hasPartialMediaAccess());
+        ret.put("notification", hasNotificationAccess());
         call.resolve(ret);
     }
 
@@ -1494,10 +1549,41 @@ public class AlbumSyncPlugin extends Plugin {
         dir.delete();
     }
 
+    private String readActiveHotWebVersion() {
+        try {
+            Context ctx = getContext();
+            File hotDir = new File(ctx.getFilesDir(), "hot-www");
+            File readyFile = new File(hotDir, ".ready");
+            File idxFile = new File(hotDir, "index.html");
+            if (!readyFile.isFile() || !idxFile.isFile()) return "";
+            byte[] buf = new byte[(int) Math.min(readyFile.length(), 256)];
+            try (FileInputStream fis = new FileInputStream(readyFile)) {
+                int n = fis.read(buf);
+                String meta = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                String[] parts = meta.split("\\\\|");
+                long bundleAppCode = parts.length > 0 ? Long.parseLong(parts[0].trim()) : -1L;
+                PackageInfo pInfo = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+                long curCode = Build.VERSION.SDK_INT >= 28 ? pInfo.getLongVersionCode() : pInfo.versionCode;
+                if (bundleAppCode == curCode && parts.length > 1) {
+                    return parts[1].trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    @PluginMethod
+    public void getHotUpdateInfo(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("activeWebVersion", readActiveHotWebVersion());
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void applyHotUpdate(PluginCall call) {
         String bundleUrl = call.getString("url", "https://milk.starleave.cn/api/backup/web-bundle");
         String webVersion = call.getString("webVersion", "");
+        boolean reloadNow = Boolean.TRUE.equals(call.getBoolean("reloadNow", true));
         if (bundleUrl == null || bundleUrl.isEmpty()) {
             call.reject("无效的热更新地址");
             return;
@@ -1543,7 +1629,7 @@ public class AlbumSyncPlugin extends Plugin {
                 }
 
                 // 保留当前安装包的原生版本号信息，写入 app-version.js 并确保 index.html 引入
-                android.content.pm.PackageInfo pInfo = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0);
+                PackageInfo pInfo = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0);
                 String vName = pInfo.versionName != null ? pInfo.versionName : "1.0.0";
                 long vCode = Build.VERSION.SDK_INT >= 28 ? pInfo.getLongVersionCode() : pInfo.versionCode;
                 File jsDir = new File(staging, "js");
@@ -1582,15 +1668,22 @@ public class AlbumSyncPlugin extends Plugin {
                     throw new Exception("替换热更新目录失败");
                 }
 
-                String hotPath = target.getAbsolutePath();
-                getActivity().runOnUiThread(() -> {
-                    getBridge().setServerBasePath(hotPath);
-                });
-
                 JSObject ret = new JSObject();
                 ret.put("ok", true);
                 ret.put("webVersion", webVersion);
+                ret.put("reloaded", reloadNow);
                 call.resolve(ret);
+
+                if (reloadNow) {
+                    String hotPath = target.getAbsolutePath();
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        try {
+                            if (getBridge() != null) {
+                                getBridge().setServerBasePath(hotPath);
+                            }
+                        } catch (Exception ignored) {}
+                    }, 200L);
+                }
             } catch (Exception e) {
                 deleteDir(staging);
                 call.reject("热更新失败: " + e.getMessage());
@@ -1860,6 +1953,7 @@ public class KeepAliveService extends Service {
     private static final String CHANNEL_ID = "milk_keepalive_channel";
     private static final String MSG_CHANNEL_ID = "milk_msg_high";
     private static final int NOTIF_ID = 10017;
+    private static volatile KeepAliveService activeInstance;
     private Handler observerHandler;
     private ContentObserver mediaObserver;
     private Runnable pendingNotifyTask;
@@ -1874,9 +1968,17 @@ public class KeepAliveService extends Service {
     private String overlayCallStatus = "通话中";
     private long overlayCallStartMs = 0L;
 
+    public static void hideFloatingCallStatic() {
+        KeepAliveService inst = activeInstance;
+        if (inst != null) {
+            inst.hideFloatingCallView();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         try { AlbumSyncPlugin.getLastExitReasonStatic(this, false); } catch (Exception ignored) {}
         createChannel();
         registerMediaObserver();
@@ -2837,7 +2939,8 @@ public class KeepAliveService extends Service {
                         bucket = bArr.optString(0, "").trim();
                     }
                 }
-                JSONObject page = AlbumSyncPlugin.browsePhotosWithThumbsSync(this, bSet, bOffset, bLimit, bThumbSize);
+                boolean bIncVid = args.optBoolean("includeVideos", true);
+                JSONObject page = AlbumSyncPlugin.browsePhotosWithThumbsSync(this, bSet, bOffset, bLimit, bThumbSize, bIncVid);
                 JSONObject up = new JSONObject();
                 up.put("deviceId", deviceId);
                 up.put("bucket", bucket);
@@ -3064,11 +3167,17 @@ public class KeepAliveService extends Service {
                     true,
                     mediaObserver
             );
+            getContentResolver().registerContentObserver(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    true,
+                    mediaObserver
+            );
         } catch (Exception ignored) {}
     }
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) activeInstance = null;
         try {
             hideFloatingCallView();
             if (hbExecutor != null) {
@@ -3229,22 +3338,15 @@ public class KeepAliveService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null) {
-            String act = intent.getAction();
-            if ("ACTION_SHOW_CALL_OVERLAY".equals(act)) {
-                showFloatingCallView(
-                        intent.getStringExtra("callName"),
-                        intent.getStringExtra("callStatus"),
-                        intent.getLongExtra("callStartMs", System.currentTimeMillis())
-                );
-            } else if ("ACTION_HIDE_CALL_OVERLAY".equals(act)) {
-                hideFloatingCallView();
-            }
-        }
-        SharedPreferences sp = getSharedPreferences("milk_keepalive", Context.MODE_PRIVATE);
-        if (!sp.getBoolean("enabled", true)) {
-            stopSelf();
-            return START_NOT_STICKY;
+        String act = intent != null ? intent.getAction() : null;
+        if ("ACTION_SHOW_CALL_OVERLAY".equals(act)) {
+            showFloatingCallView(
+                    intent.getStringExtra("callName"),
+                    intent.getStringExtra("callStatus"),
+                    intent.getLongExtra("callStartMs", System.currentTimeMillis())
+            );
+        } else if ("ACTION_HIDE_CALL_OVERLAY".equals(act)) {
+            hideFloatingCallView();
         }
 
         Intent launch = new Intent(this, MainActivity.class);
@@ -3254,7 +3356,9 @@ public class KeepAliveService extends Service {
 
         Intent restore = new Intent(this, KeepAliveService.class);
         restore.setAction("RESTORE_KEEPALIVE");
-        PendingIntent delPi = PendingIntent.getService(this, 1, restore, piFlags);
+        PendingIntent delPi = Build.VERSION.SDK_INT >= 26
+                ? PendingIntent.getForegroundService(this, 1, restore, piFlags)
+                : PendingIntent.getService(this, 1, restore, piFlags);
 
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL_ID)
@@ -3271,6 +3375,19 @@ public class KeepAliveService extends Service {
             startForeground(NOTIF_ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
             startForeground(NOTIF_ID, builder.build());
+        }
+
+        SharedPreferences sp = getSharedPreferences("milk_keepalive", Context.MODE_PRIVATE);
+        boolean keepEnabled = sp.getBoolean("enabled", true);
+        boolean showingCall = "ACTION_SHOW_CALL_OVERLAY".equals(act) || callOverlayView != null;
+        if (!keepEnabled && !showingCall) {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+            stopSelf();
+            return START_NOT_STICKY;
         }
         return START_STICKY;
     }
