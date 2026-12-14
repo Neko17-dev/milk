@@ -2861,8 +2861,11 @@ playlist.style.top = (rect.top + (player.classList.contains('collapsed') ? 65 : 
             if (window._bindMessageInputHelpers) window._bindMessageInputHelpers(DOMElements.messageInput);
             DOMElements.messageInput.addEventListener('keydown', e => {
                 if (e.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault(); isBatchMode ? addToBatch(): sendMessage();
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (!e.shiftKey) {
+                        isBatchMode ? addToBatch() : sendMessage();
+                    }
                 }
             });
             DOMElements.messageInput.addEventListener('input', e => {

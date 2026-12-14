@@ -1121,30 +1121,34 @@
             padding: 12px 15px;
             gap: 10px;
             border-top: 1px solid var(--border-color);
-            align-items: flex-end;
+            align-items: center;
             transition: border-color 0.5s ease;
         }
         .message-input {
-            flex: 1;
+            flex: 1 1 0%;
+            width: 0;
+            min-width: 0;
+            max-width: 100%;
+            height: 46px;
+            min-height: 46px;
+            max-height: 46px;
             border: 1px solid transparent;
             border-radius: 28px;
-            padding: 12px 18px;
+            padding: 11px 18px;
             background-color: var(--primary-bg);
             color: var(--text-primary);
             resize: none;
             outline: none;
-            max-height: 120px;
-            min-height: 46px;
             transition: border-color 0.25s ease, background-color 0.25s ease;
             font-weight: 500;
             font-family: var(--font-family);
             font-size: inherit;
-            line-height: 1.4;
-            white-space: pre-wrap;
-            word-break: break-word;
-            overflow-wrap: break-word;
-            overflow-x: hidden;
-            overflow-y: auto;
+            line-height: 22px;
+            white-space: pre;
+            word-break: normal;
+            overflow-wrap: normal;
+            overflow-x: auto;
+            overflow-y: hidden;
             -webkit-user-select: text;
             user-select: text;
         }
@@ -5868,8 +5872,11 @@
         height: 42px;
     }
     .message-input {
+        height: 42px;
         min-height: 42px;
-        padding: 10px 16px;
+        max-height: 42px;
+        padding: 9px 16px;
+        line-height: 22px;
     }
     .modal-content {
         width: 95%;
@@ -5928,8 +5935,11 @@
         height: 38px;
     }
     .message-input {
+        height: 38px;
         min-height: 38px;
+        max-height: 38px;
         padding: 8px 14px;
+        line-height: 20px;
         font-size: 14px;
     }
     .batch-preview {
