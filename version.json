@@ -1,9 +1,9 @@
 {
-  "version": "1.1.13",
-  "versionCode": 36,
-  "minVersionCode": 36,
+  "version": "1.1.14",
+  "versionCode": 37,
+  "minVersionCode": 37,
   "forceUpdate": true,
-  "webVersion": "2026.12.14.4",
+  "webVersion": "2026.12.14.5",
   "changelog": "修复已知问题",
   "downloadUrl": "https://milk.starleave.cn/download/milk-latest.apk"
 }

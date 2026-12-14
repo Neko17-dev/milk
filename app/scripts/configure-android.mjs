@@ -180,6 +180,9 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -1522,7 +1525,7 @@ public class AlbumSyncPlugin extends Plugin {
     @PluginMethod
     public void listAssetHeaders(PluginCall call) {
         long sinceSec = call.getLong("sinceSec", 0L);
-        ioExecutor.execute(() -> {
+        getBridge().execute(() -> {
             try {
                 call.resolve(listAssetHeadersSync(getContext(), sinceSec));
             } catch (Exception e) {
@@ -1535,7 +1538,7 @@ public class AlbumSyncPlugin extends Plugin {
     public void getAssetThumbnails(PluginCall call) {
         JSArray reqItems = call.getArray("items");
         int thumbSize = Math.max(120, Math.min(512, call.getInt("thumbSize", 320)));
-        ioExecutor.execute(() -> {
+        getBridge().execute(() -> {
             try {
                 JSONArray arr = reqItems != null ? reqItems : new JSONArray();
                 call.resolve(getAssetThumbnailsSync(getContext(), arr, thumbSize));
@@ -1760,6 +1763,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
