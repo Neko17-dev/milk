@@ -1060,15 +1060,19 @@ if (_chatSettingsEl) _chatSettingsEl.addEventListener('click', () => {
             const quoteSpellSlider = document.getElementById('quote-spell-prob-slider');
             const quoteSpellVal = document.getElementById('quote-spell-prob-value');
             if (quoteSpellSlider) {
-                const initProb = typeof settings.quoteSpellProb === 'number' ? settings.quoteSpellProb : 35;
+                const initProb = typeof settings.quoteSpellProb === 'number' ? settings.quoteSpellProb : 15;
                 quoteSpellSlider.value = initProb;
                 if (quoteSpellVal) quoteSpellVal.textContent = initProb + '%';
                 quoteSpellSlider.addEventListener('input', (e) => {
                     const v = parseInt(e.target.value, 10);
-                    settings.quoteSpellProb = isNaN(v) ? 35 : v;
+                    settings.quoteSpellProb = isNaN(v) ? 15 : v;
                     if (quoteSpellVal) quoteSpellVal.textContent = settings.quoteSpellProb + '%';
+                    if (typeof throttledSaveData === 'function') throttledSaveData();
                 });
-                quoteSpellSlider.addEventListener('change', throttledSaveData);
+                quoteSpellSlider.addEventListener('change', () => {
+                    if (typeof saveData === 'function') saveData();
+                    else if (typeof throttledSaveData === 'function') throttledSaveData();
+                });
             }
             const soundVolVal = document.getElementById('sound-volume-value');
             if (soundVolSlider) {

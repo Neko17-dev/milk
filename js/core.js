@@ -186,7 +186,9 @@ autoSendInterval: 5,
         partnerPokeCustomSoundUrl: '',
         soundVolume: 0.15,
         bottomCollapseMode: false,
-        emojiMixEnabled: true
+        emojiMixEnabled: true,
+        quoteSpellEnabled: true,
+        quoteSpellProb: 15
             };
         }
 
@@ -885,15 +887,21 @@ function manageAutoSendTimer() {
                 '#typing-indicator-toggle': 'typingIndicatorEnabled',
                 '#read-no-reply-toggle': 'allowReadNoReply',
                 '#emoji-mix-toggle': 'emojiMixEnabled',
+                '#quote-spell-toggle': 'quoteSpellEnabled',
                 '#auto-send-toggle': 'autoSendEnabled'
             };
             for (const [sel, prop] of Object.entries(_pillSyncMap)) {
                 const el = document.querySelector(sel);
                 if (el) {
-                    const val = prop === 'emojiMixEnabled' ? (settings[prop] !== false) : !!settings[prop];
+                    const val = (prop === 'emojiMixEnabled' || prop === 'quoteSpellEnabled') ? (settings[prop] !== false) : !!settings[prop];
                     el.classList.toggle('active', val);
                 }
             }
+            const _qsSlider = document.getElementById('quote-spell-prob-slider');
+            const _qsVal = document.getElementById('quote-spell-prob-value');
+            const _qsProb = typeof settings.quoteSpellProb === 'number' ? settings.quoteSpellProb : 15;
+            if (_qsSlider) _qsSlider.value = _qsProb;
+            if (_qsVal) _qsVal.textContent = _qsProb + '%';
             const _immToggle = document.getElementById('immersive-toggle');
             if (_immToggle) _immToggle.classList.toggle('active', document.body.classList.contains('immersive-mode'));
 
@@ -1727,7 +1735,7 @@ if (!isBatchMode && type === 'normal') {
         function _pickQuoteSpellReply(pool) {
             if (!Array.isArray(pool) || pool.length < 2) return null;
             if (settings.quoteSpellEnabled === false) return null;
-            const prob = typeof settings.quoteSpellProb === 'number' ? settings.quoteSpellProb : 35;
+            const prob = typeof settings.quoteSpellProb === 'number' ? settings.quoteSpellProb : 15;
             if (prob <= 0 || Math.random() * 100 >= prob) return null;
 
             const candidates = pool.filter(item => {
