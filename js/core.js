@@ -984,8 +984,12 @@ function createMessageFragment(msg, prevMsg, nextMsg, lastSenderRef) {
         callEvDiv.className = 'call-event-message';
         callEvDiv.dataset.id = msg.id;
         const icon = msg.callIcon || 'fa-video';
-        const isRejected = icon === 'fa-phone-slash';
-        const colorClass = isRejected ? 'call-event-pill--rejected' : 'call-event-pill--ended';
+        const status = msg.callStatus
+            || ((icon === 'fa-video-slash' || /中断/.test(msg.text || '')) ? 'interrupted'
+                : (icon === 'fa-phone-slash' ? 'rejected' : 'ended'));
+        const colorClass = status === 'rejected'
+            ? 'call-event-pill--rejected'
+            : (status === 'interrupted' ? 'call-event-pill--interrupted' : 'call-event-pill--ended');
         const detail = msg.callDetail ? `<span class="call-event-detail">${msg.callDetail}</span>` : '';
         callEvDiv.innerHTML = `<div class="call-event-pill ${colorClass}"><i class="fas ${icon} call-event-icon"></i><span class="call-event-label">${msg.text.replace(/ · .*/, '')}</span>${detail}<button class="call-event-delete" title="删除" onclick="(function(btn){const id=btn.closest('[data-id]').dataset.id;const idx=messages.findIndex(m=>String(m.id)===String(id));if(idx>-1){messages.splice(idx,1);renderMessages();throttledSaveData();}})(this)"><i class="fas fa-times"></i></button></div>`;
         fragment.appendChild(callEvDiv);
@@ -1282,16 +1286,22 @@ const addMessage = (message) => {
     throttledSaveData();
 };
 
-        window._addCallEvent = (icon, label, detail) => {
+        window._addCallEvent = (icon, label, detail, extra) => {
+            const opts = (extra && typeof extra === 'object') ? extra : {};
+            const resolvedIcon = icon || 'fa-video';
+            const resolvedStatus = opts.callStatus
+                || (resolvedIcon === 'fa-video-slash' ? 'interrupted' : (resolvedIcon === 'fa-phone-slash' ? 'rejected' : 'ended'));
             addMessage({
-                id: Date.now() + Math.random(),
+                id: opts.id || (Date.now() + Math.random()),
                 sender: 'system',
                 text: label + (detail ? ' · ' + detail : ''),
-                timestamp: new Date(),
+                timestamp: opts.timestamp ? new Date(opts.timestamp) : new Date(),
                 status: 'received',
                 type: 'call-event',
-                callIcon: icon || 'fa-video',
+                callIcon: resolvedIcon,
                 callDetail: detail || null,
+                callStatus: resolvedStatus,
+                callId: opts.callId || null,
                 favorited: false,
                 note: null,
             });

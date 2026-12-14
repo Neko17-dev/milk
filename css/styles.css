@@ -1425,6 +1425,16 @@
             border-color: rgba(255, 80, 80, 0.2);
             color: rgba(255, 80, 80, 0.75);
         }
+        .call-event-pill--interrupted {
+            background: rgba(245, 158, 11, 0.08);
+            border-color: rgba(245, 158, 11, 0.26);
+            color: #d97706;
+        }
+        html[data-theme="dark"] .call-event-pill--interrupted {
+            background: rgba(245, 158, 11, 0.12);
+            border-color: rgba(245, 158, 11, 0.28);
+            color: #fbbf24;
+        }
         .call-event-icon {
             font-size: 11px;
             opacity: 0.75;

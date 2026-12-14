@@ -5,14 +5,17 @@
     const KEY_POS      = 'callWindowPos';
     const KEY_SIZE     = 'callWindowSize';
     const KEY_PILL_POS = 'callPillPos';
+    const KEY_ACTIVE_CALL = 'milkActiveCallCheckpoint';
     const BG_LF_KEY    = 'callBgImageData';
 
     const S = {
         enabled:         localStorage.getItem(KEY_ENABLED) !== 'false',
         active:          false,
+        callId:          null,
         startTime:       null,
         elapsed:         0,
         timerRAF:        null,
+        checkpointTimer: null,
         minimized:       false,
         immersive:       false,
         bgImage:         null,
@@ -556,29 +559,54 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
         pill.style.right  = 'auto'; pill.style.bottom = 'auto';
     }
 
-    function sendCallEvent(icon, label, detail) {
+    function writeCallCheckpoint(extra) {
+        if (!S.active || !S.startTime || !S.callId) return;
+        try {
+            const now = Date.now();
+            const sid = (typeof SESSION_ID !== 'undefined' && SESSION_ID) ? SESSION_ID : null;
+            const payload = Object.assign({
+                callId: S.callId,
+                sessionId: sid,
+                startTime: S.startTime,
+                elapsed: Math.max(0, now - S.startTime),
+                lastActiveTs: now
+            }, extra || {});
+            localStorage.setItem(KEY_ACTIVE_CALL, JSON.stringify(payload));
+        } catch (_) {}
+    }
+
+    function clearCallCheckpoint() {
+        try { localStorage.removeItem(KEY_ACTIVE_CALL); } catch (_) {}
+    }
+
+    function sendCallEvent(icon, label, detail, extra) {
         if (typeof window._addCallEvent === 'function') {
-            window._addCallEvent(icon, label, detail);
+            window._addCallEvent(icon, label, detail, extra);
         } else {
             let tries = 0;
             const t = setInterval(() => {
                 if (typeof window._addCallEvent === 'function') {
                     clearInterval(t);
-                    window._addCallEvent(icon, label, detail);
+                    window._addCallEvent(icon, label, detail, extra);
                 }
                 if (++tries > 25) clearInterval(t);
             }, 200);
         }
     }
 
-    function sendCallMsg(dur) {
-        if (dur < 2000) return;
-        sendCallEvent('fa-video', '视频通话已结束', fmt(dur));
+    function recordConnectedCallEnd(dur, mode, callId) {
+        const safeDur = Math.max(1000, dur);
+        if (mode === 'interrupted') {
+            sendCallEvent('fa-video-slash', '视频通话中断', fmt(safeDur), { callStatus: 'interrupted', callId });
+        } else {
+            sendCallEvent('fa-video', '视频通话已结束', fmt(safeDur), { callStatus: 'ended', callId });
+        }
     }
 
     function startCall(isPartner) {
         if (!S.enabled) return;
-        S.active = true; S.startTime = null; S.elapsed = 0;
+        S.active = true; S.callId = null; S.startTime = null; S.elapsed = 0;
+        clearInterval(S.checkpointTimer); S.checkpointTimer = null;
         S.minimized = false; S.isPartnerCall = !!isPartner; S.immersive = false;
         document.getElementById('call-window')?.classList.remove('immersive');
 
@@ -623,7 +651,11 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
         } else {
             S.connectingTimer = setTimeout(() => {
                 if (!S.active) return;
+                S.callId = 'call_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
                 S.startTime = Date.now();
+                writeCallCheckpoint();
+                clearInterval(S.checkpointTimer);
+                S.checkpointTimer = setInterval(() => writeCallCheckpoint(), 2000);
                 if (conn) conn.classList.remove('visible');
                 if (body) body.style.display = '';
                 tick();
@@ -631,12 +663,17 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
         }
     }
 
-    function endCall() {
+    function endCall(reason, opts) {
         if (!S.active) return;
-        const dur = S.elapsed;
-        S.active = false; S.startTime = null;
+        const mode = (typeof reason === 'string' && reason === 'interrupted') ? 'interrupted' : 'normal';
+        const wasConnected = Boolean(S.startTime);
+        const dur = wasConnected ? Math.max(1000, Date.now() - S.startTime) : 0;
+        const endedCallId = S.callId;
+        S.active = false; S.startTime = null; S.elapsed = 0; S.callId = null;
         cancelAnimationFrame(S.timerRAF);
         clearTimeout(S.connectingTimer); clearTimeout(S.incomingTimer);
+        clearInterval(S.checkpointTimer); S.checkpointTimer = null;
+        clearCallCheckpoint();
 
         ['call-window','call-mini-pill','call-incoming-overlay'].forEach(id => {
             const e = document.getElementById(id);
@@ -652,12 +689,23 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
 
         localStorage.setItem(KEY_POS,  JSON.stringify(S.pos));
         localStorage.setItem(KEY_SIZE, JSON.stringify(S.size));
-        sendCallMsg(dur);
+        if (wasConnected) {
+            recordConnectedCallEnd(dur, mode, endedCallId);
+        }
         syncNativeCallOverlay(false);
-        if (typeof showNotification === 'function' && dur > 1500)
-            showNotification(`通话结束 · ${fmt(dur)}`, 'info', 3000);
-        else if (typeof showNotification === 'function' && dur <= 1500 && dur > 0)
-            showNotification('通话已挂断', 'info', 2000);
+        const silent = Boolean(opts && opts.silent);
+        if (!silent && typeof showNotification === 'function') {
+            if (wasConnected) {
+                if (mode === 'interrupted') {
+                    const prefix = (opts && opts.toastPrefix) ? opts.toastPrefix : '视频通话中断';
+                    showNotification(`${prefix} · ${fmt(dur)}`, 'warning', 3200);
+                } else {
+                    showNotification(`通话结束 · ${fmt(dur)}`, 'info', 3000);
+                }
+            } else if (mode === 'normal') {
+                showNotification('通话已挂断', 'info', 2000);
+            }
+        }
     }
 
     function showIncomingCall() {
@@ -752,12 +800,105 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
             syncNativeCallOverlay(false);
             return;
         }
+        writeCallCheckpoint();
         if (document.hidden) {
             syncNativeCallOverlay(true);
         } else {
             syncNativeCallOverlay(false);
+            if (S.startTime) {
+                cancelAnimationFrame(S.timerRAF);
+                tick();
+            }
         }
     });
+
+    window.addEventListener('offline', function () {
+        if (S.active) {
+            endCall('interrupted', { toastPrefix: '网络断开，视频通话中断' });
+        }
+    });
+
+    function handleUnloadInterrupt() {
+        if (!S.active) return;
+        if (S.startTime && S.callId) {
+            writeCallCheckpoint({ interruptedAt: Date.now() });
+        } else {
+            clearCallCheckpoint();
+        }
+        syncNativeCallOverlay(false);
+    }
+    window.addEventListener('pagehide', handleUnloadInterrupt);
+    window.addEventListener('beforeunload', handleUnloadInterrupt);
+
+    async function recoverInterruptedCall() {
+        if (S.active) return false;
+        let raw = null;
+        try { raw = localStorage.getItem(KEY_ACTIVE_CALL); } catch (_) {}
+        if (!raw) return false;
+        clearCallCheckpoint();
+        syncNativeCallOverlay(false);
+        let cp = null;
+        try { cp = JSON.parse(raw); } catch (_) { return false; }
+        if (!cp || !cp.callId || !cp.startTime) return false;
+
+        const endTs = Number(cp.interruptedAt || cp.lastActiveTs || Date.now());
+        const rawDur = Number(cp.elapsed) > 0 ? Number(cp.elapsed) : Math.max(1000, endTs - Number(cp.startTime));
+        const dur = Math.max(1000, rawDur);
+        const detail = fmt(dur);
+        const curSid = (typeof SESSION_ID !== 'undefined' && SESSION_ID) ? SESSION_ID : null;
+        const targetSid = cp.sessionId || curSid;
+
+        if (!targetSid || targetSid === curSid) {
+            if (typeof messages !== 'undefined' && Array.isArray(messages) && messages.some(m => m && m.callId === cp.callId)) {
+                return false;
+            }
+            if (typeof window._addCallEvent === 'function') {
+                window._addCallEvent('fa-video-slash', '视频通话中断', detail, {
+                    callStatus: 'interrupted',
+                    callId: cp.callId,
+                    timestamp: new Date(endTs)
+                });
+                if (typeof saveData === 'function') {
+                    try { await saveData(); } catch (_) {}
+                }
+                return true;
+            }
+            return false;
+        }
+
+        if (window.localforage && typeof APP_PREFIX !== 'undefined') {
+            try {
+                const sessionList = await localforage.getItem(APP_PREFIX + 'sessionList');
+                if (Array.isArray(sessionList) && !sessionList.some(s => s && s.id === targetSid)) {
+                    return false;
+                }
+                const msgKey = `${APP_PREFIX}${targetSid}_chatMessages`;
+                const savedMsgs = await localforage.getItem(msgKey);
+                const arr = Array.isArray(savedMsgs) ? savedMsgs : [];
+                if (!arr.some(m => m && m.callId === cp.callId)) {
+                    arr.push({
+                        id: Date.now() + Math.random(),
+                        sender: 'system',
+                        text: '视频通话中断 · ' + detail,
+                        timestamp: new Date(endTs),
+                        status: 'received',
+                        type: 'call-event',
+                        callIcon: 'fa-video-slash',
+                        callDetail: detail,
+                        callStatus: 'interrupted',
+                        callId: cp.callId,
+                        favorited: false,
+                        note: null
+                    });
+                    await localforage.setItem(msgKey, arr);
+                    return true;
+                }
+            } catch (e) {
+                console.warn('[call] 跨会话恢复中断通话记录失败:', e);
+            }
+        }
+        return false;
+    }
 
     function toggleImmersive() {
         S.immersive = !S.immersive;
@@ -880,8 +1021,8 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
             clearTimeout(S.incomingTimer); startCall(true);
         });
 
-        document.getElementById('call-hangup-btn')?.addEventListener('click', endCall);
-        document.getElementById('call-mini-hangup')?.addEventListener('click', e => { e.stopPropagation(); endCall(); });
+        document.getElementById('call-hangup-btn')?.addEventListener('click', () => endCall('normal'));
+        document.getElementById('call-mini-hangup')?.addEventListener('click', e => { e.stopPropagation(); endCall('normal'); });
         document.getElementById('call-minimize-btn')?.addEventListener('click', minimizeWindow);
         document.getElementById('call-mini-pill')?.addEventListener('click', e => {
             if (e.target.closest('.call-mini-hangup')) return;
@@ -927,14 +1068,14 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
             if (btn) btn.style.display = S.enabled ? '' : 'none';
             const collapsedCallBtn = document.getElementById('collapsed-call-btn');
             if (collapsedCallBtn) collapsedCallBtn.style.display = S.enabled ? '' : 'none';
-            if (!S.enabled && S.active) endCall();
+            if (!S.enabled && S.active) endCall('interrupted', { toastPrefix: '通话已关闭，视频通话中断' });
             S.enabled ? scheduleRandomCall() : clearTimeout(S.randomCallTimer);
         });
 
         initDrag(); initPillDrag(); initResize();
     }
 
-    window.callFeature = { startCall, endCall, showIncomingCall, restoreWindow, minimizeWindow };
+    window.callFeature = { startCall, endCall, showIncomingCall, restoreWindow, minimizeWindow, recoverInterruptedCall };
 
     function init() {
         injectCSS();

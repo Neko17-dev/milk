@@ -172,6 +172,8 @@
             max-width: 85%;
             text-align: center;
         }
+        .sys-pill--interrupted { color: #fbbf24; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.25); }
+        .sys-pill--rejected { color: #f87171; background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.22); }
 
         .msg-row { display: flex; flex-direction: column; max-width: min(76%, 640px); }
         .msg-row.sent { align-self: flex-end; align-items: flex-end; }
@@ -943,7 +945,13 @@
 
             if (m.type === 'system' || m.type === 'call-event') {
                 var sp = document.createElement('div');
-                sp.className = 'sys-pill';
+                var pillCls = 'sys-pill';
+                if (m.type === 'call-event') {
+                    var cStatus = m.callStatus || ((m.callIcon === 'fa-video-slash' || /中断/.test(m.text || '')) ? 'interrupted' : (m.callIcon === 'fa-phone-slash' ? 'rejected' : 'ended'));
+                    if (cStatus === 'interrupted') pillCls += ' sys-pill--interrupted';
+                    else if (cStatus === 'rejected') pillCls += ' sys-pill--rejected';
+                }
+                sp.className = pillCls;
                 sp.textContent = m.text || '[系统消息]';
                 frag.appendChild(sp);
                 return;
