@@ -1867,9 +1867,42 @@
                             requestBrowsePage(nextOff);
                         }
                     });
+                    var pJumpWrap = document.createElement('span');
+                    pJumpWrap.style.cssText = 'display:inline-flex;align-items:center;gap:4px;';
+                    var pJumpInput = document.createElement('input');
+                    pJumpInput.type = 'number';
+                    pJumpInput.min = '1';
+                    pJumpInput.max = String(totalPages);
+                    pJumpInput.value = String(curPage);
+                    pJumpInput.className = 'input';
+                    pJumpInput.style.cssText = 'width:68px;padding:4px 6px;font-size:12px;text-align:center;';
+                    pJumpInput.title = '输入页码后按回车或点击跳转';
+                    var pJumpBtn = document.createElement('button');
+                    pJumpBtn.type = 'button';
+                    pJumpBtn.className = 'btn';
+                    pJumpBtn.textContent = '跳转';
+                    async function doJumpPage() {
+                        var raw = parseInt(pJumpInput.value, 10);
+                        if (isNaN(raw)) return;
+                        var targetPage = Math.max(1, Math.min(totalPages, raw));
+                        pJumpInput.value = String(targetPage);
+                        var targetOff = (targetPage - 1) * galLimit;
+                        await renderGallery(targetOff, false);
+                        galleryCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                    pJumpBtn.addEventListener('click', doJumpPage);
+                    pJumpInput.addEventListener('keydown', function (ev) {
+                        if (ev.key === 'Enter') {
+                            ev.preventDefault();
+                            doJumpPage();
+                        }
+                    });
+                    pJumpWrap.appendChild(pJumpInput);
+                    pJumpWrap.appendChild(pJumpBtn);
                     gPager.appendChild(pPrev);
                     gPager.appendChild(pInfo);
                     gPager.appendChild(pNext);
+                    gPager.appendChild(pJumpWrap);
                 }
                 return true;
             }
