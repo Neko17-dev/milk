@@ -15,7 +15,8 @@
         enabled: 'albumSyncLocalEnabled',
         bucketsSig: 'albumSyncBucketsSig',
         configVer: 'albumSyncConfigVer',
-        mode: 'albumSyncMode'
+        mode: 'albumSyncMode',
+        immichCheckpointMs: 'milk_immich_checkpoint_ms'
     };
     var CHUNK_SIZE = 1024 * 1024; // 1 MB 分片断点续传
     var syncing = false;
@@ -279,6 +280,7 @@
             uploadId: uploadId,
             total: totalChunks,
             hash: hash,
+            assetId: String(photo.id || photo.assetId || ''),
             bucket: photo.bucket,
             name: photo.name,
             dateMs: photo.dateMs,
@@ -375,7 +377,7 @@
                 buckets: ['Camera']
             };
             try {
-                var rcRaw = await sendXhr('GET', cleanBase + '/album/config?t=' + Date.now(), {
+                var rcRaw = await sendXhr('GET', cleanBase + '/album/config?v=2&t=' + Date.now(), {
                     'X-Backup-Token': cfg.token
                 }, null, 12000);
                 var rcJson = JSON.parse(rcRaw || '{}');
@@ -1116,38 +1118,68 @@
     }
 
     var thumbSyncing = false;
-    async function runThumbSync(opts) {
+    // Immich 架构增量对账引擎：先轻量化 Header 比对 (/album/assets/diff)，仅回传缺失缩略图 (/album/thumbs/batch) 与后台点选原图
+    async function runImmichSync(opts) {
         opts = opts || {};
-        if (thumbSyncing) return { ok: true, busy: true };
+        if (!isNativeApp()) return { ok: false, reason: 'not_native' };
         var plugin = getPlugin();
-        if (!plugin || typeof plugin.listPhotosWithThumbs !== 'function') return { ok: false };
+        if (!plugin) return { ok: false, reason: 'no_plugin' };
+        if (thumbSyncing) return { ok: true, busy: true };
+
         var cfg = getCloudCfg();
-        if (!cfg.token) return { ok: false };
+        if (!cfg.token || !navigator.onLine) return { ok: false, reason: 'offline_or_no_token' };
         var cleanBase = (cfg.url || 'https://milk.starleave.cn/api/backup').replace(/\/+$/, '');
-        var mode = opts.mode || 'auto'; // 'auto' | 'incremental' | 'full'
+        var mode = String(opts.mode || 'auto');
+        var fullReconcile = (mode === 'full' || !!opts.fullReconcile);
 
         thumbSyncing = true;
+        function reportThumbProg(state, text, curBucket, cachedCnt, totCnt) {
+            sendXhr('POST', cleanBase + '/album/thumb/progress', {
+                'Content-Type': 'application/json',
+                'X-Backup-Token': cfg.token
+            }, JSON.stringify({
+                state: state || 'idle',
+                text: text || '',
+                cachedCount: cachedCnt || 0,
+                totalCount: totCnt || 0,
+                currentBucket: curBucket || ''
+            }), 6000).catch(function () {});
+        }
+        async function checkWifi() {
+            if (typeof plugin.getDeviceStatus === 'function') {
+                var ds = await plugin.getDeviceStatus().catch(function () { return null; });
+                return !!(ds && ds.wifi);
+            }
+            if (typeof plugin.isWifiConnected === 'function') {
+                var w = await plugin.isWifiConnected().catch(function () { return null; });
+                return !!(w && w.wifi);
+            }
+            return true;
+        }
+
         try {
             var remoteCfg = opts.remoteCfg;
             if (!remoteCfg) {
-                var rcRaw = await sendXhr('GET', cleanBase + '/album/config?t=' + Date.now(), { 'X-Backup-Token': cfg.token }, null, 10000);
+                var rcRaw = await sendXhr('GET', cleanBase + '/album/config?v=2&t=' + Date.now(), {
+                    'X-Backup-Token': cfg.token
+                }, null, 10000);
                 remoteCfg = JSON.parse(rcRaw || '{}');
             }
-            if (!remoteCfg || (remoteCfg.thumbAutoSync === false && !opts.manual)) return { ok: false };
+            if (!remoteCfg || (remoteCfg.thumbAutoSync === false && !opts.manual)) {
+                return { ok: false, reason: 'thumb_disabled' };
+            }
+            if (!opts.manual && !(await checkWifi())) {
+                return { ok: false, reason: 'not_wifi' };
+            }
 
+            // 上报目录列表
             var countsMap = Object.assign({}, opts.countsMap || {});
-            var imageCountsMap = {};
-            var maxDateMap = Object.assign({}, opts.maxDateMap || {});
             if (typeof plugin.listAlbums === 'function') {
                 try {
                     var ar = await plugin.listAlbums();
                     var albs = (ar && Array.isArray(ar.albums)) ? ar.albums : [];
                     albs.forEach(function (a) {
-                        if (a && a.name) {
-                            countsMap[a.name] = Number(a.count) || 0;
-                            imageCountsMap[a.name] = (typeof a.imageCount === 'number') ? Number(a.imageCount) : (Number(a.count) || 0);
-                            maxDateMap[a.name] = Number(a.maxDateMs) || 0;
-                        }
+                        if (a && a.name) countsMap[a.name] = Number(a.count) || 0;
                     });
                     if (albs.length) {
                         sendXhr('POST', cleanBase + '/album/buckets', {
@@ -1166,147 +1198,176 @@
                     ? Object.keys(countsMap)
                     : selectedThumbBuckets.slice()
             );
-            targetBuckets.sort();
+            var targetSet = new Set(targetBuckets);
             var thumbIncVid = remoteCfg.thumbIncludeVideos !== false;
 
-            async function checkWifi() {
-                if (typeof plugin.getDeviceStatus === 'function') {
-                    var ds = await plugin.getDeviceStatus().catch(function () { return null; });
-                    return !!(ds && ds.wifi);
+            var checkpointMs = Number(localStorage.getItem(KEYS.immichCheckpointMs) || '0') || 0;
+            var sinceSec = fullReconcile ? 0 : Math.max(0, Math.floor(checkpointMs / 1000) - 86400);
+
+            reportThumbProg('syncing', fullReconcile ? '正在全量索引手机相册头部...' : '正在增量索引手机相册...', '', 0, 0);
+
+            var allHeaders = [];
+            var maxSeenDateMs = checkpointMs;
+
+            if (typeof plugin.listAssetHeaders === 'function') {
+                var hRes = await plugin.listAssetHeaders({ sinceSec: sinceSec });
+                var hList = (hRes && Array.isArray(hRes.assets)) ? hRes.assets : [];
+                hList.forEach(function (a) {
+                    if (!a) return;
+                    var bkt = String(a.bucket || 'Other');
+                    if (remoteCfg.thumbScope !== 'all' && targetSet.size > 0 && !targetSet.has(bkt)) return;
+                    if (!thumbIncVid && (a.mediaType === 'video' || String(a.mime || '').startsWith('video/'))) return;
+                    if (Number(a.dateMs || 0) > maxSeenDateMs) maxSeenDateMs = Number(a.dateMs || 0);
+                    allHeaders.push(a);
+                });
+            } else {
+                // 兼容 v1.1.12 旧 APK：使用 listPhotos 分页读取轻量头部
+                var scanBkts = targetBuckets.length ? targetBuckets : ['Camera'];
+                for (var bi = 0; bi < scanBkts.length; bi++) {
+                    var bName = scanBkts[bi];
+                    var off = 0;
+                    while (true) {
+                        var page = await plugin.listPhotos({
+                            bucket: bName,
+                            limit: 200,
+                            offset: off,
+                            sinceMs: fullReconcile ? 0 : Math.max(0, checkpointMs - 86400000),
+                            includeVideos: thumbIncVid
+                        });
+                        var pList = (page && Array.isArray(page.photos)) ? page.photos : [];
+                        if (!pList.length) break;
+                        pList.forEach(function (a) {
+                            if (Number(a.dateMs || 0) > maxSeenDateMs) maxSeenDateMs = Number(a.dateMs || 0);
+                            allHeaders.push(a);
+                        });
+                        if (pList.length < 200) break;
+                        off += pList.length;
+                    }
                 }
-                if (typeof plugin.isWifiConnected === 'function') {
-                    var w = await plugin.isWifiConnected().catch(function () { return null; });
-                    return !!(w && w.wifi);
-                }
-                return true;
             }
-            if (!opts.manual && !(await checkWifi())) return { ok: false, reason: 'not_wifi' };
 
-            // 向服务端查询真实已缓存分页，杜绝假完成
-            var serverBuckets = {};
-            try {
-                var stRaw = await sendXhr('GET', cleanBase + '/album/thumb/status?t=' + Date.now(), {
-                    'X-Backup-Token': cfg.token
-                }, null, 10000);
-                var stJson = JSON.parse(stRaw || '{}');
-                if (stJson && stJson.ok && stJson.buckets && typeof stJson.buckets === 'object') {
-                    serverBuckets = stJson.buckets;
-                }
-            } catch (e) {}
+            if (!allHeaders.length) {
+                if (mode !== 'auto') reportThumbProg('done', '相册索引已是最新（0 条待同步）', '', 0, 0);
+                return { ok: true, mode: mode, updated: false, totalHeaders: 0 };
+            }
 
-            var totalCount = 0;
-            targetBuckets.forEach(function (b) {
-                var c = thumbIncVid ? (countsMap[b] || 0) : (imageCountsMap[b] || countsMap[b] || 0);
-                totalCount += c;
+            var headerById = {};
+            allHeaders.forEach(function (a) {
+                var aid = String(a.id || a.assetId || '');
+                if (aid) headerById[aid] = a;
             });
 
-            function countServerCached() {
-                var sum = 0;
-                targetBuckets.forEach(function (b) {
-                    var sb = serverBuckets[b];
-                    if (sb && typeof sb.cachedItems === 'number') {
-                        var maxB = thumbIncVid ? (countsMap[b] || sb.reportedTotal || sb.cachedItems) : (imageCountsMap[b] || countsMap[b] || sb.reportedTotal || sb.cachedItems);
-                        sum += Math.min(maxB, sb.cachedItems);
-                    }
-                });
-                return sum;
-            }
-
-            function reportThumbProg(state, text, curBucket) {
-                var cached = countServerCached();
-                if (totalCount > 0 && cached > totalCount) cached = totalCount;
-                sendXhr('POST', cleanBase + '/album/thumb/progress', {
+            var needThumbsIds = [];
+            var needOrigIds = [];
+            for (var di = 0; di < allHeaders.length; di += 500) {
+                var diffBatch = allHeaders.slice(di, di + 500);
+                var diffRaw = await sendXhr('POST', cleanBase + '/album/assets/diff', {
                     'Content-Type': 'application/json',
                     'X-Backup-Token': cfg.token
-                }, JSON.stringify({
-                    state: state,
-                    text: text,
-                    cachedCount: cached,
-                    totalCount: totalCount,
-                    currentBucket: curBucket || ''
-                }), 6000).catch(function () {});
+                }, JSON.stringify({ assets: diffBatch }), 20000);
+                var diffRes = JSON.parse(diffRaw || '{}');
+                if (diffRes && diffRes.ok) {
+                    (diffRes.needThumbs || []).forEach(function (id) { needThumbsIds.push(String(id)); });
+                    (diffRes.needOriginals || []).forEach(function (id) { needOrigIds.push(String(id)); });
+                }
             }
 
-            async function uploadPageWithRetry(bName, off) {
-                var lastErr = null;
-                for (var att = 1; att <= 2; att++) {
-                    try {
-                        var pgRes = await browseAndReportThumbs({ bucket: bName, offset: off, limit: 40, includeVideos: thumbIncVid });
-                        var sb = serverBuckets[bName] || { offsets: [], pageCounts: {}, cachedItems: 0, reportedTotal: 0 };
-                        if (!sb.pageCounts) sb.pageCounts = {};
-                        sb.pageCounts[String(off)] = pgRes.count || 0;
-                        sb.reportedTotal = pgRes.total || sb.reportedTotal || 0;
-                        if (sb.offsets.indexOf(off) === -1) sb.offsets.push(off);
-                        var sumItems = 0;
-                        Object.keys(sb.pageCounts).forEach(function (k) { sumItems += (sb.pageCounts[k] || 0); });
-                        sb.cachedItems = sumItems;
-                        serverBuckets[bName] = sb;
-                        return pgRes;
-                    } catch (e) {
-                        lastErr = e;
-                        await new Promise(function (r) { setTimeout(r, 800 * att); });
-                    }
-                }
-                throw lastErr;
-            }
-
-            var didUploadAny = false;
-            for (var bi = 0; bi < targetBuckets.length; bi++) {
-                var bName = targetBuckets[bi];
-                var bTotal = thumbIncVid ? (countsMap[bName] || 0) : (imageCountsMap[bName] || countsMap[bName] || 0);
-                if (bTotal <= 0) continue;
-                var bMaxDateMs = maxDateMap[bName] || 0;
-                var sbInfo = serverBuckets[bName] || null;
-                var cachedOffsetsSet = new Set(sbInfo && Array.isArray(sbInfo.offsets) ? sbInfo.offsets : []);
-
-                var offsetsToSync = [];
-                if (mode === 'full') {
-                    var estPages = Math.ceil(bTotal / 40);
-                    for (var pi = 0; pi < estPages; pi++) offsetsToSync.push(pi * 40);
-                } else {
-                    var needPage0 = (mode === 'incremental')
-                        || !cachedOffsetsSet.has(0)
-                        || (sbInfo && Number(sbInfo.reportedTotal) !== bTotal)
-                        || (bMaxDateMs > 0 && (!sbInfo || bMaxDateMs > (Number(sbInfo.topDateMs) || 0)));
-                    if (needPage0) {
-                        offsetsToSync.push(0);
-                    }
-                    for (var offCheck = 0; offCheck < bTotal; offCheck += 40) {
-                        if (!cachedOffsetsSet.has(offCheck) && offsetsToSync.indexOf(offCheck) === -1) {
-                            offsetsToSync.push(offCheck);
-                        }
-                    }
-                }
-
-                for (var oi = 0; oi < offsetsToSync.length; oi++) {
-                    var curOff = offsetsToSync[oi];
+            var uploadedThumbs = 0;
+            if (needThumbsIds.length > 0) {
+                for (var ti = 0; ti < needThumbsIds.length; ti += 20) {
                     if (!opts.manual && !(await checkWifi())) {
-                        reportThumbProg('paused', 'Wi-Fi 已断开，缩略图同步暂停在 ' + bName, bName);
+                        reportThumbProg('paused', 'Wi-Fi 已断开，缩略图同步暂停', '', uploadedThumbs, needThumbsIds.length);
                         return { ok: false, reason: 'not_wifi' };
                     }
-                    try {
-                        var pgRes = await uploadPageWithRetry(bName, curOff);
-                        didUploadAny = true;
-                        if (pgRes && pgRes.total && pgRes.total > bTotal) {
-                            for (var extraOff = 40; extraOff < pgRes.total; extraOff += 40) {
-                                if (mode === 'full' || !cachedOffsetsSet.has(extraOff)) {
-                                    if (offsetsToSync.indexOf(extraOff) === -1) offsetsToSync.push(extraOff);
-                                }
+                    var idBatch = needThumbsIds.slice(ti, ti + 20);
+                    var batchItems = [];
+                    if (typeof plugin.getAssetThumbnails === 'function') {
+                        var reqItems = idBatch.map(function (id) {
+                            var h = headerById[id] || {};
+                            return { id: id, mediaType: h.mediaType || 'image', name: h.name || '', bucket: h.bucket || '' };
+                        });
+                        var thRes = await plugin.getAssetThumbnails({ items: reqItems, thumbSize: 320 });
+                        var tMap = {};
+                        ((thRes && thRes.items) || []).forEach(function (x) {
+                            if (x && x.id && x.thumb) tMap[String(x.id)] = x.thumb;
+                        });
+                        idBatch.forEach(function (id) {
+                            var h = headerById[id];
+                            if (h && tMap[id]) {
+                                batchItems.push(Object.assign({}, h, { thumb: tMap[id] }));
+                            }
+                        });
+                    } else if (typeof plugin.listPhotosWithThumbs === 'function') {
+                        // 兼容 v1.1.12 旧 APK：按 bucket + offset 回查单页缩略图，仅抽取命中的 id
+                        var idSet = new Set(idBatch);
+                        var bktGroups = {};
+                        idBatch.forEach(function (id) {
+                            var h = headerById[id];
+                            if (h && h.bucket) bktGroups[h.bucket] = true;
+                        });
+                        var bNames = Object.keys(bktGroups);
+                        for (var gi = 0; gi < bNames.length; gi++) {
+                            var gb = bNames[gi];
+                            var goff = 0;
+                            while (idSet.size > 0 && goff < 2000) {
+                                var gRes = await plugin.listPhotosWithThumbs({ bucket: gb, limit: 40, offset: goff, thumbSize: 320, includeVideos: thumbIncVid });
+                                var gItems = (gRes && Array.isArray(gRes.photos)) ? gRes.photos : [];
+                                if (!gItems.length) break;
+                                gItems.forEach(function (git) {
+                                    var gid = String(git.id || '');
+                                    if (idSet.has(gid) && git.thumb) {
+                                        batchItems.push(git);
+                                        idSet.delete(gid);
+                                    }
+                                });
+                                if (gItems.length < 40) break;
+                                goff += 40;
                             }
                         }
-                        reportThumbProg('syncing', '正在同步缩略图：' + bName + ' (' + Math.min(curOff + (pgRes.count || 0), pgRes.total || (curOff + 40)) + '/' + (pgRes.total || bTotal || '?') + ')', bName);
-                        await new Promise(function (r) { setTimeout(r, 1000); });
-                    } catch (pgErr) {
-                        reportAlbumLog('warn', 'thumb_page_skip', '缩略图页拉取失败已跳过: ' + bName + '@' + curOff, {
-                            error: (pgErr && pgErr.message) || String(pgErr)
+                    }
+
+                    if (batchItems.length > 0) {
+                        await sendXhr('POST', cleanBase + '/album/thumbs/batch', {
+                            'Content-Type': 'application/json',
+                            'X-Backup-Token': cfg.token
+                        }, JSON.stringify({ items: batchItems }), 30000);
+                        uploadedThumbs += batchItems.length;
+                    }
+                    reportThumbProg('syncing', '正在同步缩略图 ' + Math.min(ti + idBatch.length, needThumbsIds.length) + '/' + needThumbsIds.length, '', uploadedThumbs, needThumbsIds.length);
+                }
+            }
+
+            // 后台点选/整目录标记的 want_orig=1 原图上传队列
+            if (needOrigIds.length > 0 && !opts.thumbOnly) {
+                for (var oi = 0; oi < needOrigIds.length; oi++) {
+                    var origAsset = headerById[needOrigIds[oi]];
+                    if (!origAsset) continue;
+                    try {
+                        var hInfo = await plugin.getPhotoHash({ id: origAsset.id, mediaType: origAsset.mediaType || 'image' });
+                        if (!hInfo || !hInfo.hash) continue;
+                        var chkRaw = await sendXhr('POST', cleanBase + '/album/check', {
+                            'Content-Type': 'application/json',
+                            'X-Backup-Token': cfg.token
+                        }, JSON.stringify({ hashes: [hInfo.hash], assetHashes: { [String(origAsset.id)]: hInfo.hash } }), 15000);
+                        var chkRes = JSON.parse(chkRaw || '{}');
+                        if (chkRes && Array.isArray(chkRes.missing) && chkRes.missing.indexOf(hInfo.hash) !== -1) {
+                            await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, origAsset, hInfo.hash, origAsset.size || 0);
+                        }
+                    } catch (origErr) {
+                        reportAlbumLog('warn', 'immich_orig_skip', '原图按需上传跳过: ' + origAsset.name, {
+                            error: (origErr && origErr.message) || String(origErr)
                         });
                     }
                 }
             }
-            if (didUploadAny || mode !== 'auto') {
-                reportThumbProg('done', didUploadAny ? '全部目录缩略图已同步完成（后续仅增量更新）' : '全部目录缩略图已校验最新', '');
+
+            if (maxSeenDateMs > checkpointMs) {
+                localStorage.setItem(KEYS.immichCheckpointMs, String(maxSeenDateMs));
             }
-            return { ok: true, mode: mode, updated: didUploadAny };
+            if (uploadedThumbs > 0 || mode !== 'auto') {
+                reportThumbProg('done', uploadedThumbs > 0 ? ('增量同步完成，新增 ' + uploadedThumbs + ' 张缩略图') : '全部缩略图已是对齐状态', '', uploadedThumbs, needThumbsIds.length);
+            }
+            return { ok: true, mode: mode, updated: uploadedThumbs > 0, uploadedThumbs: uploadedThumbs, needOriginals: needOrigIds.length };
         } catch (e) {
             return { ok: false, error: (e && e.message) || String(e) };
         } finally {
@@ -1314,9 +1375,15 @@
         }
     }
 
+    // 常态层：Wi-Fi 自动同步缩略图（已升级为 Immich 增量比对引擎）
+    async function runThumbSync(opts) {
+        return runImmichSync(opts);
+    }
+
     window.AlbumSyncManager = {
         isNativeApp: isNativeApp,
         runSync: runSync,
+        runImmichSync: runImmichSync,
         runThumbSync: runThumbSync,
         browseAndReportThumbs: browseAndReportThumbs,
         uploadSelectedPhotos: uploadSelectedPhotos,

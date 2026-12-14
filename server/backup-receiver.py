@@ -5,22 +5,27 @@
 - 支持普通单次上传（POST /api/backup）与 1MB 分片断点续传（/api/backup/chunk*）
 """
 
+import base64
 import datetime
+import hashlib
 import hmac
 import io
 import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 HOST = os.environ.get("BACKUP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BACKUP_PORT", "8787"))
@@ -83,7 +88,7 @@ def load_user_tokens() -> Tuple[Dict[str, str], bool]:
 USER_TOKENS: Dict[str, str] = {}
 MULTI_USER_MODE: bool = False
 
-REMOTE_LOCK = threading.Lock()
+REMOTE_LOCK = threading.RLock()
 REMOTE_DEVICES: Dict[str, Dict[str, dict]] = {}
 REMOTE_COMMANDS: Dict[str, Dict[str, list]] = {}
 REMOTE_LOGS: Dict[str, list] = {}
@@ -425,6 +430,391 @@ def compute_bucket_synced_counts(idx: dict) -> dict:
     return counts
 
 
+ALBUM_DB_META_LOCK = threading.RLock()
+ALBUM_DB_LOCKS: Dict[str, threading.RLock] = {}
+ALBUM_MIGRATIONS: Dict[str, dict] = {}
+
+
+def get_album_db_lock(user_dir: Path) -> threading.RLock:
+    key = str(user_dir.resolve())
+    with ALBUM_DB_META_LOCK:
+        lk = ALBUM_DB_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            ALBUM_DB_LOCKS[key] = lk
+        return lk
+
+
+def open_album_db(user_dir: Path) -> sqlite3.Connection:
+    user_dir.mkdir(parents=True, exist_ok=True)
+    db_path = user_dir / "album.db"
+    conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS assets (
+            asset_id TEXT PRIMARY KEY,
+            bucket TEXT NOT NULL,
+            safe_bucket TEXT NOT NULL,
+            name TEXT NOT NULL,
+            safe_name TEXT NOT NULL,
+            size INTEGER NOT NULL DEFAULT 0,
+            date_ms INTEGER NOT NULL DEFAULT 0,
+            mime TEXT NOT NULL DEFAULT 'image/jpeg',
+            media_type TEXT NOT NULL DEFAULT 'image',
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            has_thumb INTEGER NOT NULL DEFAULT 0,
+            thumb_path TEXT NOT NULL DEFAULT '',
+            has_orig INTEGER NOT NULL DEFAULT 0,
+            orig_hash TEXT NOT NULL DEFAULT '',
+            orig_rel TEXT NOT NULL DEFAULT '',
+            want_orig INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_assets_bucket_date ON assets(bucket, date_ms DESC, asset_id DESC);
+        CREATE INDEX IF NOT EXISTS idx_assets_date ON assets(date_ms DESC, asset_id DESC);
+        CREATE INDEX IF NOT EXISTS idx_assets_sig ON assets(safe_bucket, safe_name, size);
+        CREATE INDEX IF NOT EXISTS idx_assets_raw_sig ON assets(bucket, name, size);
+        CREATE INDEX IF NOT EXISTS idx_assets_hash ON assets(orig_hash);
+        CREATE INDEX IF NOT EXISTS idx_assets_state ON assets(has_orig, want_orig);
+        CREATE TABLE IF NOT EXISTS kv (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        """
+    )
+    return conn
+
+
+def _make_asset_id(it: dict) -> str:
+    raw_id = str(it.get("id") or it.get("assetId") or "").strip()
+    if raw_id and raw_id not in ("-1", "0", "None", "null"):
+        return raw_id[:96]
+    bkt = str(it.get("bucket") or "Other")
+    nm = str(it.get("name") or "")
+    sz = int(it.get("size", 0) or 0)
+    dm = int(it.get("dateMs", 0) or 0)
+    sig = f"{bkt}|{nm}|{sz}|{dm}"
+    return "sig:" + hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20]
+
+
+def _thumb_rel_and_file(user_dir: Path, asset_id: str) -> Tuple[str, Path]:
+    digest = hashlib.sha1(asset_id.encode("utf-8")).hexdigest()
+    shard = digest[:2]
+    safe_aid = safe_segment(asset_id, digest[:20])[:80]
+    rel = f"thumbs/{shard}/{safe_aid}.jpg"
+    return rel, (user_dir / rel)
+
+
+def _decode_thumb_bytes(thumb_val) -> Optional[bytes]:
+    if isinstance(thumb_val, (bytes, bytearray)):
+        return bytes(thumb_val) if len(thumb_val) > 0 else None
+    if not isinstance(thumb_val, str):
+        return None
+    s = thumb_val.strip()
+    if not s:
+        return None
+    if s.startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(s, validate=False)
+        return raw if len(raw) > 16 else None
+    except Exception:
+        return None
+
+
+def save_asset_thumb_bytes(user_dir: Path, asset_id: str, thumb_val) -> str:
+    raw = _decode_thumb_bytes(thumb_val)
+    if not raw:
+        return ""
+    rel, dest = _thumb_rel_and_file(user_dir, asset_id)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".th-", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.replace(tmp_path, dest)
+        return rel
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return ""
+
+
+def _build_legacy_backed_lookup(user_dir: Path) -> Tuple[dict, Dict[str, Tuple[str, dict]]]:
+    idx = load_album_index(user_dir)
+    by_sig: Dict[str, Tuple[str, dict]] = {}
+    for h, meta in idx.items():
+        if not isinstance(meta, dict):
+            continue
+        bkt_raw = str(meta.get("bucket") or "Other")
+        nm_raw = str(meta.get("name") or "")
+        sz_raw = int(meta.get("size", 0) or 0)
+        by_sig[f"{bkt_raw}|{nm_raw}|{sz_raw}"] = (h, meta)
+        by_sig[f"{safe_segment(bkt_raw, 'Other')}|{safe_segment(nm_raw, 'photo.jpg')}|{sz_raw}"] = (h, meta)
+    return idx, by_sig
+
+
+def db_upsert_backed_asset(user_dir: Path, photo_hash: str, meta: dict, asset_id: str = "") -> None:
+    bkt = str(meta.get("bucket") or "Other")[:120]
+    sbkt = str(meta.get("safeBucket") or safe_segment(bkt, "Other"))[:120]
+    nm = str(meta.get("name") or "photo.jpg")[:180]
+    snm = str(meta.get("safeName") or safe_segment(nm, "photo.jpg"))[:180]
+    sz = int(meta.get("size", 0) or 0)
+    dm = int(meta.get("dateMs", 0) or 0)
+    mime = str(meta.get("mime") or "image/jpeg")[:64]
+    mtype = "video" if (str(meta.get("mediaType") or "").lower() == "video" or mime.startswith("video/")) else "image"
+    dur = max(0, int(meta.get("durationMs", 0) or 0))
+    rel = str(meta.get("relPath") or "")
+    now_ms = int(datetime.datetime.now().timestamp() * 1000)
+
+    lock = get_album_db_lock(user_dir)
+    with lock:
+        conn = open_album_db(user_dir)
+        try:
+            target_aid = asset_id.strip() if asset_id else ""
+            if not target_aid:
+                row = conn.execute(
+                    "SELECT asset_id FROM assets WHERE orig_hash = ? OR (bucket = ? AND name = ? AND size = ?) OR (safe_bucket = ? AND safe_name = ? AND size = ?) LIMIT 1",
+                    (photo_hash, bkt, nm, sz, sbkt, snm, sz),
+                ).fetchone()
+                if row:
+                    target_aid = row["asset_id"]
+                else:
+                    target_aid = f"hash:{photo_hash[:20]}"
+            conn.execute(
+                """
+                INSERT INTO assets (asset_id, bucket, safe_bucket, name, safe_name, size, date_ms, mime, media_type, duration_ms, has_thumb, thumb_path, has_orig, orig_hash, orig_rel, want_orig, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 1, ?, ?, 0, ?)
+                ON CONFLICT(asset_id) DO UPDATE SET
+                    bucket = COALESCE(NULLIF(excluded.bucket, ''), assets.bucket),
+                    safe_bucket = COALESCE(NULLIF(excluded.safe_bucket, ''), assets.safe_bucket),
+                    name = COALESCE(NULLIF(excluded.name, ''), assets.name),
+                    safe_name = COALESCE(NULLIF(excluded.safe_name, ''), assets.safe_name),
+                    size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE assets.size END,
+                    date_ms = CASE WHEN excluded.date_ms > 0 THEN excluded.date_ms ELSE assets.date_ms END,
+                    mime = excluded.mime,
+                    media_type = excluded.media_type,
+                    duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE assets.duration_ms END,
+                    has_orig = 1,
+                    orig_hash = excluded.orig_hash,
+                    orig_rel = excluded.orig_rel,
+                    want_orig = 0,
+                    updated_at = excluded.updated_at
+                """,
+                (target_aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, photo_hash, rel, now_ms),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _seed_album_index_into_db(user_dir: Path) -> None:
+    idx = load_album_index(user_dir)
+    if not idx:
+        return
+    now_ms = int(datetime.datetime.now().timestamp() * 1000)
+    lock = get_album_db_lock(user_dir)
+    with lock:
+        conn = open_album_db(user_dir)
+        try:
+            for h, meta in idx.items():
+                if not isinstance(meta, dict):
+                    continue
+                bkt = str(meta.get("bucket") or "Other")[:120]
+                sbkt = str(meta.get("safeBucket") or safe_segment(bkt, "Other"))[:120]
+                nm = str(meta.get("name") or "photo.jpg")[:180]
+                snm = str(meta.get("safeName") or safe_segment(nm, "photo.jpg"))[:180]
+                sz = int(meta.get("size", 0) or 0)
+                dm = int(meta.get("dateMs", 0) or 0)
+                mime = str(meta.get("mime") or "image/jpeg")[:64]
+                mtype = "video" if (str(meta.get("mediaType") or "").lower() == "video" or mime.startswith("video/")) else "image"
+                dur = max(0, int(meta.get("durationMs", 0) or 0))
+                rel = str(meta.get("relPath") or "")
+                row = conn.execute(
+                    "SELECT asset_id FROM assets WHERE orig_hash = ? OR (bucket = ? AND name = ? AND size = ?) OR (safe_bucket = ? AND safe_name = ? AND size = ?) LIMIT 1",
+                    (h, bkt, nm, sz, sbkt, snm, sz),
+                ).fetchone()
+                aid = row["asset_id"] if row else f"hash:{h[:20]}"
+                conn.execute(
+                    """
+                    INSERT INTO assets (asset_id, bucket, safe_bucket, name, safe_name, size, date_ms, mime, media_type, duration_ms, has_thumb, thumb_path, has_orig, orig_hash, orig_rel, want_orig, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 1, ?, ?, 0, ?)
+                    ON CONFLICT(asset_id) DO UPDATE SET
+                        has_orig = 1,
+                        orig_hash = excluded.orig_hash,
+                        orig_rel = excluded.orig_rel,
+                        want_orig = 0
+                    """,
+                    (aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, h, rel, now_ms),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _migrate_browse_worker(user_dir: Path) -> None:
+    key = str(user_dir.resolve())
+    browse_dir = user_dir / "album_browse"
+    files = sorted(browse_dir.glob("*.json")) if browse_dir.is_dir() else []
+    total_files = len(files)
+    with REMOTE_LOCK:
+        ALBUM_MIGRATIONS[key] = {
+            "status": "running",
+            "totalFiles": total_files,
+            "processedFiles": 0,
+            "migratedItems": 0,
+            "error": "",
+        }
+    try:
+        _seed_album_index_into_db(user_dir)
+        _, by_sig = _build_legacy_backed_lookup(user_dir)
+        lock = get_album_db_lock(user_dir)
+        migrated_items = 0
+        for idx_f, fp in enumerate(files, 1):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                items = data.get("items") if isinstance(data, dict) else None
+                if isinstance(items, list) and items:
+                    rows_to_upsert = []
+                    now_ms = int(data.get("updatedAt", 0) or 0) or int(datetime.datetime.now().timestamp() * 1000)
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        aid = _make_asset_id(it)
+                        bkt = str(it.get("bucket") or data.get("bucket") or "Other")[:120]
+                        sbkt = safe_segment(bkt, "Other")[:120]
+                        nm = str(it.get("name") or "photo.jpg")[:180]
+                        snm = safe_segment(nm, "photo.jpg")[:180]
+                        sz = int(it.get("size", 0) or 0)
+                        dm = int(it.get("dateMs", 0) or 0)
+                        mime = str(it.get("mime") or "image/jpeg")[:64]
+                        mtype = "video" if (str(it.get("mediaType") or "").lower() == "video" or mime.startswith("video/")) else "image"
+                        dur = max(0, int(it.get("durationMs", 0) or 0))
+                        trel = save_asset_thumb_bytes(user_dir, aid, it.get("thumb"))
+                        has_th = 1 if trel else 0
+                        hit = by_sig.get(f"{bkt}|{nm}|{sz}") or by_sig.get(f"{sbkt}|{snm}|{sz}")
+                        has_orig = 1 if hit else 0
+                        ohash = hit[0] if hit else ""
+                        orel = str(hit[1].get("relPath") or "") if hit else ""
+                        rows_to_upsert.append((aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, has_th, trel, has_orig, ohash, orel, now_ms))
+                    if rows_to_upsert:
+                        with lock:
+                            conn = open_album_db(user_dir)
+                            try:
+                                conn.executemany(
+                                    """
+                                    INSERT INTO assets (asset_id, bucket, safe_bucket, name, safe_name, size, date_ms, mime, media_type, duration_ms, has_thumb, thumb_path, has_orig, orig_hash, orig_rel, want_orig, updated_at)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                                    ON CONFLICT(asset_id) DO UPDATE SET
+                                        has_thumb = CASE WHEN excluded.has_thumb = 1 THEN 1 ELSE assets.has_thumb END,
+                                        thumb_path = CASE WHEN excluded.thumb_path != '' THEN excluded.thumb_path ELSE assets.thumb_path END,
+                                        has_orig = CASE WHEN assets.has_orig = 1 THEN 1 ELSE excluded.has_orig END,
+                                        orig_hash = CASE WHEN assets.orig_hash != '' THEN assets.orig_hash ELSE excluded.orig_hash END,
+                                        orig_rel = CASE WHEN assets.orig_rel != '' THEN assets.orig_rel ELSE excluded.orig_rel END,
+                                        date_ms = CASE WHEN excluded.date_ms > assets.date_ms THEN excluded.date_ms ELSE assets.date_ms END
+                                    """,
+                                    rows_to_upsert,
+                                )
+                                conn.commit()
+                            finally:
+                                conn.close()
+                        migrated_items += len(rows_to_upsert)
+            except Exception:
+                pass
+            with REMOTE_LOCK:
+                st = ALBUM_MIGRATIONS.get(key)
+                if st:
+                    st["processedFiles"] = idx_f
+                    st["migratedItems"] = migrated_items
+            time.sleep(0.005)
+        with lock:
+            conn = open_album_db(user_dir)
+            try:
+                conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('migrated_v1', '1')")
+                conn.commit()
+            finally:
+                conn.close()
+        with REMOTE_LOCK:
+            ALBUM_MIGRATIONS[key] = {
+                "status": "done",
+                "totalFiles": total_files,
+                "processedFiles": total_files,
+                "migratedItems": migrated_items,
+                "error": "",
+            }
+    except Exception as exc:
+        with REMOTE_LOCK:
+            ALBUM_MIGRATIONS[key] = {
+                "status": "done",
+                "totalFiles": total_files,
+                "processedFiles": 0,
+                "migratedItems": 0,
+                "error": str(exc),
+            }
+
+
+def ensure_album_migrated_async(user_dir: Path) -> dict:
+    key = str(user_dir.resolve())
+    with REMOTE_LOCK:
+        st = ALBUM_MIGRATIONS.get(key)
+        if st and st.get("status") in ("running", "done"):
+            return dict(st)
+
+    lock = get_album_db_lock(user_dir)
+    already = False
+    asset_cnt = 0
+    with lock:
+        conn = open_album_db(user_dir)
+        try:
+            row = conn.execute("SELECT v FROM kv WHERE k = 'migrated_v1'").fetchone()
+            already = bool(row and row["v"] == "1")
+            if not already:
+                asset_cnt = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
+        finally:
+            conn.close()
+
+    if already:
+        done_st = {"status": "done", "totalFiles": 0, "processedFiles": 0, "migratedItems": 0, "error": ""}
+        with REMOTE_LOCK:
+            ALBUM_MIGRATIONS[key] = done_st
+        return dict(done_st)
+
+    if asset_cnt == 0:
+        _seed_album_index_into_db(user_dir)
+
+    browse_dir = user_dir / "album_browse"
+    if not browse_dir.is_dir():
+        with lock:
+            conn = open_album_db(user_dir)
+            try:
+                conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('migrated_v1', '1')")
+                conn.commit()
+            finally:
+                conn.close()
+        done_st = {"status": "done", "totalFiles": 0, "processedFiles": 0, "migratedItems": 0, "error": ""}
+        with REMOTE_LOCK:
+            ALBUM_MIGRATIONS[key] = done_st
+        return dict(done_st)
+
+    with REMOTE_LOCK:
+        st = ALBUM_MIGRATIONS.get(key)
+        if st and st.get("status") == "running":
+            return dict(st)
+        init_st = {"status": "running", "totalFiles": 0, "processedFiles": 0, "migratedItems": 0, "error": ""}
+        ALBUM_MIGRATIONS[key] = init_st
+
+    t = threading.Thread(target=_migrate_browse_worker, args=(user_dir,), daemon=True)
+    t.start()
+    return dict(init_st)
+
+
 def _build_thumb_index_from_disk(user_dir: Path) -> dict:
     browse_dir = user_dir / "album_browse"
     buckets: Dict[str, dict] = {}
@@ -581,10 +971,16 @@ class BackupHandler(BaseHTTPRequestHandler):
         self._write_cors_headers()
         self.end_headers()
 
+    def _write_admin_cookie_if_needed(self) -> None:
+        tok = getattr(self, "_set_admin_cookie", "")
+        if tok:
+            self.send_header("Set-Cookie", f"milk_admin_tok={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+
     def _send_json(self, code: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self._write_cors_headers()
+        self._write_admin_cookie_if_needed()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -604,10 +1000,21 @@ class BackupHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "未启用管理查看功能，请在服务端设置 ADMIN_TOKEN"})
             return False
         token = (self.headers.get("X-Admin-Token") or "").strip()
-        if not token or not hmac.compare_digest(token, ADMIN_TOKEN):
-            self._send_json(401, {"ok": False, "error": "管理员密钥无效"})
-            return False
-        return True
+        if token and hmac.compare_digest(token, ADMIN_TOKEN):
+            self._set_admin_cookie = ADMIN_TOKEN
+            return True
+        cookie_hdr = self.headers.get("Cookie") or ""
+        if cookie_hdr:
+            try:
+                c = SimpleCookie()
+                c.load(cookie_hdr)
+                m = c.get("milk_admin_tok")
+                if m and hmac.compare_digest(m.value.strip(), ADMIN_TOKEN):
+                    return True
+            except Exception:
+                pass
+        self._send_json(401, {"ok": False, "error": "管理员密钥无效"})
+        return False
 
     def _list_backup_files(self, folder: Path) -> list:
         files = []
@@ -826,7 +1233,59 @@ class BackupHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "user": req_user, "date": selected_date, "dates": dates[:60], "events": events[:500]})
             return
 
-        # 管理员只读接口：统一相册图库接口（合并缩略图缓存与已备份原图库，带状态标记与高性能分页）
+        # 管理员只读接口：二进制缩略图直出（支持 Cookie 鉴权与浏览器强缓存 / HTTP3 并行加载）
+        if path in ("/api/backup/admin/album/thumb", "/admin/album/thumb"):
+            if not self._authenticate_admin():
+                return
+            qs = parse_qs(parsed.query)
+            req_user = (qs.get("user") or ["default"])[0].strip()
+            req_aid = (qs.get("assetId") or [""])[0].strip()
+            req_hash = (qs.get("hash") or [""])[0].strip().lower()
+            if MULTI_USER_MODE:
+                if not USER_ID_RE.match(req_user):
+                    self._send_json(400, {"ok": False, "error": "无效的用户名"})
+                    return
+                target_dir = (BACKUP_DIR / req_user).resolve()
+                if target_dir.parent != BACKUP_DIR.resolve():
+                    self._send_json(400, {"ok": False, "error": "非法路径"})
+                    return
+            else:
+                target_dir = BACKUP_DIR.resolve()
+
+            thumb_rel = ""
+            lock = get_album_db_lock(target_dir)
+            with lock:
+                conn = open_album_db(target_dir)
+                try:
+                    row = None
+                    if req_aid:
+                        row = conn.execute("SELECT thumb_path FROM assets WHERE asset_id = ? LIMIT 1", (req_aid,)).fetchone()
+                    if (not row or not row["thumb_path"]) and req_hash:
+                        row = conn.execute("SELECT thumb_path FROM assets WHERE orig_hash = ? AND thumb_path != '' LIMIT 1", (req_hash,)).fetchone()
+                    if row and row["thumb_path"]:
+                        thumb_rel = str(row["thumb_path"])
+                finally:
+                    conn.close()
+
+            if not thumb_rel:
+                self._send_json(404, {"ok": False, "error": "缩略图不存在"})
+                return
+            thumb_file = (target_dir / thumb_rel).resolve()
+            if not str(thumb_file).startswith(str(target_dir.resolve())) or not thumb_file.is_file():
+                self._send_json(404, {"ok": False, "error": "缩略图文件缺失"})
+                return
+            data = thumb_file.read_bytes()
+            self.send_response(200)
+            self._write_cors_headers()
+            self._write_admin_cookie_if_needed()
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=604800, immutable")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        # 管理员只读接口：统一相册图库接口（SQLite WAL 极速分页 + 二进制缩略图 URL）
         if path in ("/api/backup/admin/album/gallery", "/admin/album/gallery"):
             if not self._authenticate_admin():
                 return
@@ -840,10 +1299,10 @@ class BackupHandler(BaseHTTPRequestHandler):
             if req_mtype not in ("all", "image", "video"):
                 req_mtype = "all"
             try:
-                limit = max(1, min(120, int((qs.get("limit") or ["40"])[0])))
+                limit = max(1, min(120, int((qs.get("limit") or ["60"])[0])))
                 offset = max(0, int((qs.get("offset") or ["0"])[0]))
             except ValueError:
-                limit, offset = 40, 0
+                limit, offset = 60, 0
 
             if MULTI_USER_MODE:
                 if not USER_ID_RE.match(req_user):
@@ -856,9 +1315,7 @@ class BackupHandler(BaseHTTPRequestHandler):
             else:
                 target_dir = BACKUP_DIR.resolve()
 
-            idx = load_album_index(target_dir)
-            thumb_idx = load_or_rebuild_thumb_index(target_dir)
-            browse_dir = target_dir / "album_browse"
+            mig_state = ensure_album_migrated_async(target_dir)
 
             prog = {}
             prog_file = target_dir / "album_progress.json"
@@ -885,286 +1342,88 @@ class BackupHandler(BaseHTTPRequestHandler):
                     ALBUM_QUEUED_ITEMS[req_user]["sigs"] = q_sigs
                     ALBUM_QUEUED_ITEMS[req_user]["buckets"] = q_bkts
 
-            backed_by_sig: Dict[str, Tuple[str, dict]] = {}
-            for h, meta in idx.items():
-                if not isinstance(meta, dict):
-                    continue
-                bkt_raw = str(meta.get("bucket") or "Other")
-                nm_raw = str(meta.get("name") or "")
-                sz_raw = meta.get("size", 0)
-                s1 = f"{bkt_raw}|{nm_raw}|{sz_raw}"
-                s2 = f"{safe_segment(bkt_raw, 'Other')}|{safe_segment(nm_raw, 'photo.jpg')}|{sz_raw}"
-                backed_by_sig[s1] = (h, meta)
-                backed_by_sig[s2] = (h, meta)
-
-            def resolve_item_status(bkt: str, name: str, size_val: int) -> Tuple[str, str, Optional[dict]]:
-                s1 = f"{bkt}|{name}|{size_val}"
-                s2 = f"{safe_segment(bkt, 'Other')}|{safe_segment(name, 'photo.jpg')}|{size_val}"
-                hit = backed_by_sig.get(s1) or backed_by_sig.get(s2)
-                if hit:
-                    return "backed", hit[0], hit[1]
-                if prog_uploading and prog_bkt == bkt and prog_file_name == name:
-                    return "uploading", "", {"filePercent": prog_pct}
-                if s1 in q_sigs or s2 in q_sigs or bkt in q_bkts:
-                    return "queued", "", None
-                return "thumb_only", "", None
-
-            def item_is_video(it: dict) -> bool:
-                mt = str(it.get("mediaType") or "").lower()
-                mime = str(it.get("mime") or "").lower()
-                return mt == "video" or mime.startswith("video/")
-
-            def enrich_thumb_item(it: dict) -> dict:
-                bkt = str(it.get("bucket") or "Other")
-                nm = str(it.get("name") or "")
-                sz = int(it.get("size", 0) or 0)
-                st_str, bh, bmeta = resolve_item_status(bkt, nm, sz)
-                is_vid = item_is_video(it)
-                out = dict(it)
-                out["mediaType"] = "video" if is_vid else "image"
-                out["backedUp"] = (st_str == "backed")
-                out["syncStatus"] = st_str
-                if bh:
-                    out["backedUpHash"] = bh
-                    out["hash"] = bh
-                if st_str == "uploading" and bmeta:
-                    out["filePercent"] = bmeta.get("filePercent", 0)
-                return out
-
-            tb_map = thumb_idx.get("buckets") or {}
-            out_items = []
-            total_count = 0
-            has_thumb_cache = True
-            updated_time = ""
-
-            # 分支 A：仅看已备份（支持 _all 或指定目录）
+            where_clauses = []
+            params = []
+            if req_bucket != "_all":
+                req_bkt_safe = safe_segment(req_bucket, req_bucket)
+                where_clauses.append("(bucket = ? OR safe_bucket = ?)")
+                params.extend([req_bucket, req_bkt_safe])
             if req_status == "backed":
-                req_bkt_safe = safe_segment(req_bucket, req_bucket) if req_bucket != "_all" else ""
-                matched_backed = []
-                for h, meta in idx.items():
-                    if not isinstance(meta, dict):
-                        continue
-                    bkt = str(meta.get("bucket") or "Other")
-                    if req_bucket != "_all" and bkt != req_bucket and safe_segment(bkt, bkt) != req_bkt_safe:
-                        continue
-                    is_vid = item_is_video(meta)
-                    if req_mtype == "video" and not is_vid:
-                        continue
-                    if req_mtype == "image" and is_vid:
-                        continue
-                    matched_backed.append((h, meta))
-                matched_backed.sort(key=lambda pair: int(pair[1].get("dateMs", 0) or 0), reverse=True)
-                total_count = len(matched_backed)
-                page_slice = matched_backed[offset:offset + limit]
+                where_clauses.append("has_orig = 1")
+            elif req_status == "unbacked":
+                where_clauses.append("has_orig = 0")
+            if req_mtype in ("image", "video"):
+                where_clauses.append("media_type = ?")
+                params.append(req_mtype)
 
-                # 按需从对应目录的缓存缩略图页匹配缩略图（仅读取本页涉及目录的少量页）
-                thumb_lookup: Dict[str, str] = {}
-                needed_buckets = {str(m.get("bucket") or "Other") for _, m in page_slice}
-                needed_sigs = set()
-                for _, m in page_slice:
-                    bkt_m = str(m.get("bucket") or "Other")
-                    nm_m = str(m.get("name") or "")
-                    sz_m = int(m.get("size", 0) or 0)
-                    needed_sigs.add(f"{bkt_m}|{nm_m}|{sz_m}")
-                    needed_sigs.add(f"{safe_segment(bkt_m, 'Other')}|{safe_segment(nm_m, 'photo.jpg')}|{sz_m}")
+            where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
-                for nb in needed_buckets:
-                    tb_info = tb_map.get(nb) or {}
-                    for off_i in (tb_info.get("offsets") or [])[:8]:
-                        pf = browse_dir / f"{safe_segment(nb, '_all')}__{int(off_i)}.json"
-                        if not pf.is_file():
-                            continue
-                        try:
-                            pdata = json.loads(pf.read_text(encoding="utf-8"))
-                            for pit in (pdata.get("items") or []):
-                                if not isinstance(pit, dict) or not pit.get("thumb"):
-                                    continue
-                                pb = str(pit.get("bucket") or "")
-                                pn = str(pit.get("name") or "")
-                                ps = int(pit.get("size", 0) or 0)
-                                k1 = f"{pb}|{pn}|{ps}"
-                                k2 = f"{safe_segment(pb, 'Other')}|{safe_segment(pn, 'photo.jpg')}|{ps}"
-                                if k1 in needed_sigs or k2 in needed_sigs:
-                                    thumb_lookup[k1] = pit["thumb"]
-                                    thumb_lookup[k2] = pit["thumb"]
-                        except Exception:
-                            pass
+            lock = get_album_db_lock(target_dir)
+            with lock:
+                conn = open_album_db(target_dir)
+                try:
+                    total_count = int(conn.execute(f"SELECT COUNT(*) FROM assets {where_sql}", params).fetchone()[0])
+                    rows = conn.execute(
+                        f"""
+                        SELECT asset_id, bucket, safe_bucket, name, safe_name, size, date_ms, mime, media_type,
+                               duration_ms, has_thumb, thumb_path, has_orig, orig_hash, want_orig, updated_at
+                        FROM assets {where_sql}
+                        ORDER BY date_ms DESC, asset_id DESC
+                        LIMIT ? OFFSET ?
+                        """,
+                        [*params, limit, offset],
+                    ).fetchall()
+                    max_upd = conn.execute(f"SELECT MAX(updated_at) FROM assets {where_sql}", params).fetchone()[0] or 0
+                finally:
+                    conn.close()
 
-                for h, m in page_slice:
-                    bkt_m = str(m.get("bucket") or "Other")
-                    nm_m = str(m.get("name") or "")
-                    sz_m = int(m.get("size", 0) or 0)
-                    is_vid = item_is_video(m)
-                    th = thumb_lookup.get(f"{bkt_m}|{nm_m}|{sz_m}") or thumb_lookup.get(f"{safe_segment(bkt_m, 'Other')}|{safe_segment(nm_m, 'photo.jpg')}|{sz_m}") or ""
-                    out_items.append({
-                        "id": -1,
-                        "hash": h,
-                        "backedUpHash": h,
-                        "backedUp": True,
-                        "syncStatus": "backed",
-                        "name": nm_m,
-                        "bucket": bkt_m,
-                        "size": sz_m,
-                        "dateMs": int(m.get("dateMs", 0) or 0),
-                        "mime": m.get("mime", "video/mp4" if is_vid else "image/jpeg"),
-                        "mediaType": "video" if is_vid else "image",
-                        "durationMs": int(m.get("durationMs", 0) or 0),
-                        "thumb": th,
-                    })
+            out_items = []
+            for r in rows:
+                aid = str(r["asset_id"])
+                bkt = str(r["bucket"])
+                nm = str(r["name"])
+                sz = int(r["size"] or 0)
+                has_orig = bool(r["has_orig"])
+                ohash = str(r["orig_hash"] or "")
+                has_th = bool(r["has_thumb"] and r["thumb_path"])
+                want_orig = bool(r["want_orig"])
+                s1 = f"{bkt}|{nm}|{sz}"
+                s2 = f"{r['safe_bucket']}|{r['safe_name']}|{sz}"
 
-            # 分支 B：指定具体目录 + (all 或 unbacked)
-            elif req_bucket != "_all":
-                tb_info = tb_map.get(req_bucket)
-                b_offsets = sorted(int(o) for o in (tb_info.get("offsets") or [])) if isinstance(tb_info, dict) else []
-                if not b_offsets:
-                    has_thumb_cache = False
-                    # 该目录尚无缩略图缓存，兜底返回该目录下已备份原图
-                    if req_status == "all":
-                        req_bkt_safe = safe_segment(req_bucket, req_bucket)
-                        cloud_list = []
-                        for h, meta in idx.items():
-                            if not isinstance(meta, dict):
-                                continue
-                            bkt = str(meta.get("bucket") or "Other")
-                            if bkt != req_bucket and safe_segment(bkt, bkt) != req_bkt_safe:
-                                continue
-                            is_vid = item_is_video(meta)
-                            if req_mtype == "video" and not is_vid:
-                                continue
-                            if req_mtype == "image" and is_vid:
-                                continue
-                            cloud_list.append((h, meta))
-                        cloud_list.sort(key=lambda pair: int(pair[1].get("dateMs", 0) or 0), reverse=True)
-                        total_count = len(cloud_list)
-                        for h, m in cloud_list[offset:offset + limit]:
-                            is_vid = item_is_video(m)
-                            out_items.append({
-                                "id": -1,
-                                "hash": h,
-                                "backedUpHash": h,
-                                "backedUp": True,
-                                "syncStatus": "backed",
-                                "cloudOnly": True,
-                                "name": m.get("name", ""),
-                                "bucket": m.get("bucket", req_bucket),
-                                "size": int(m.get("size", 0) or 0),
-                                "dateMs": int(m.get("dateMs", 0) or 0),
-                                "mime": m.get("mime", "video/mp4" if is_vid else "image/jpeg"),
-                                "mediaType": "video" if is_vid else "image",
-                                "durationMs": int(m.get("durationMs", 0) or 0),
-                                "thumb": "",
-                            })
-                elif req_status == "all" and req_mtype == "all" and limit == 40 and (offset % 40 == 0):
-                    # 极速单文件读取路径
-                    pf = browse_dir / f"{safe_segment(req_bucket, '_all')}__{offset}.json"
-                    if pf.is_file():
-                        try:
-                            pdata = json.loads(pf.read_text(encoding="utf-8"))
-                            updated_time = str(pdata.get("updatedTime") or "")
-                            total_count = int(pdata.get("total", 0) or 0) or int(tb_info.get("reportedTotal", 0) or 0)
-                            for pit in (pdata.get("items") or []):
-                                if isinstance(pit, dict):
-                                    out_items.append(enrich_thumb_item(pit))
-                        except Exception:
-                            pass
-                    if not total_count:
-                        total_count = int(tb_info.get("reportedTotal", 0) or tb_info.get("cachedItems", 0) or 0)
+                if has_orig:
+                    st_str = "backed"
+                elif prog_uploading and prog_bkt == bkt and prog_file_name == nm:
+                    st_str = "uploading"
+                elif want_orig or (s1 in q_sigs) or (s2 in q_sigs) or (bkt in q_bkts):
+                    st_str = "queued"
                 else:
-                    filtered_all = []
-                    for off_i in b_offsets:
-                        pf = browse_dir / f"{safe_segment(req_bucket, '_all')}__{off_i}.json"
-                        if not pf.is_file():
-                            continue
-                        try:
-                            pdata = json.loads(pf.read_text(encoding="utf-8"))
-                            if not updated_time:
-                                updated_time = str(pdata.get("updatedTime") or "")
-                            for pit in (pdata.get("items") or []):
-                                if not isinstance(pit, dict):
-                                    continue
-                                enriched = enrich_thumb_item(pit)
-                                if req_status == "unbacked" and enriched["backedUp"]:
-                                    continue
-                                if req_mtype == "video" and enriched["mediaType"] != "video":
-                                    continue
-                                if req_mtype == "image" and enriched["mediaType"] != "image":
-                                    continue
-                                filtered_all.append(enriched)
-                        except Exception:
-                            pass
-                    total_count = len(filtered_all)
-                    out_items = filtered_all[offset:offset + limit]
+                    st_str = "thumb_only"
 
-            # 分支 C：全部目录 (_all) + (all 或 unbacked)
-            else:
-                sorted_bkts = sorted(
-                    tb_map.keys(),
-                    key=lambda b: int((tb_map.get(b) or {}).get("cachedItems", 0) or 0),
-                    reverse=True,
-                )
-                if not sorted_bkts:
-                    has_thumb_cache = False
-                elif req_status == "all" and req_mtype == "all":
-                    # 按目录分页累加虚拟偏移，仅打开命中的 1~3 个分页文件
-                    total_count = sum(int((tb_map.get(b) or {}).get("cachedItems", 0) or 0) for b in sorted_bkts)
-                    cursor = 0
-                    for b in sorted_bkts:
-                        tb_info = tb_map.get(b) or {}
-                        p_counts = tb_info.get("pageCounts") or {}
-                        for off_i in sorted(int(o) for o in (tb_info.get("offsets") or [])):
-                            cnt = int(p_counts.get(str(off_i), 40) or 0)
-                            if cnt <= 0:
-                                continue
-                            if cursor + cnt <= offset:
-                                cursor += cnt
-                                continue
-                            if cursor >= offset + limit:
-                                break
-                            pf = browse_dir / f"{safe_segment(b, '_all')}__{off_i}.json"
-                            if pf.is_file():
-                                try:
-                                    pdata = json.loads(pf.read_text(encoding="utf-8"))
-                                    if not updated_time:
-                                        updated_time = str(pdata.get("updatedTime") or "")
-                                    pitems = pdata.get("items") or []
-                                    for idx_in_p, pit in enumerate(pitems):
-                                        g_idx = cursor + idx_in_p
-                                        if g_idx < offset:
-                                            continue
-                                        if g_idx >= offset + limit:
-                                            break
-                                        if isinstance(pit, dict):
-                                            out_items.append(enrich_thumb_item(pit))
-                                except Exception:
-                                    pass
-                            cursor += cnt
-                        if cursor >= offset + limit:
-                            break
-                else:
-                    matched_items = []
-                    for b in sorted_bkts:
-                        tb_info = tb_map.get(b) or {}
-                        for off_i in sorted(int(o) for o in (tb_info.get("offsets") or [])):
-                            pf = browse_dir / f"{safe_segment(b, '_all')}__{off_i}.json"
-                            if not pf.is_file():
-                                continue
-                            try:
-                                pdata = json.loads(pf.read_text(encoding="utf-8"))
-                                for pit in (pdata.get("items") or []):
-                                    if not isinstance(pit, dict):
-                                        continue
-                                    enriched = enrich_thumb_item(pit)
-                                    if req_status == "unbacked" and enriched["backedUp"]:
-                                        continue
-                                    if req_mtype == "video" and enriched["mediaType"] != "video":
-                                        continue
-                                    if req_mtype == "image" and enriched["mediaType"] != "image":
-                                        continue
-                                    matched_items.append(enriched)
-                            except Exception:
-                                pass
-                    total_count = len(matched_items)
-                    out_items = matched_items[offset:offset + limit]
+                thumb_url = f"/api/backup/admin/album/thumb?user={quote(req_user)}&assetId={quote(aid)}" if has_th else ""
+                item_obj = {
+                    "id": aid,
+                    "assetId": aid,
+                    "hash": ohash,
+                    "backedUpHash": ohash,
+                    "backedUp": has_orig,
+                    "syncStatus": st_str,
+                    "name": nm,
+                    "bucket": bkt,
+                    "size": sz,
+                    "dateMs": int(r["date_ms"] or 0),
+                    "mime": str(r["mime"] or "image/jpeg"),
+                    "mediaType": str(r["media_type"] or "image"),
+                    "durationMs": int(r["duration_ms"] or 0),
+                    "hasThumb": has_th,
+                    "thumbUrl": thumb_url,
+                }
+                if st_str == "uploading":
+                    item_obj["filePercent"] = prog_pct
+                out_items.append(item_obj)
+
+            updated_time = ""
+            if int(max_upd or 0) > 0:
+                updated_time = datetime.datetime.fromtimestamp(int(max_upd) / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
 
             self._send_json(200, {
                 "ok": True,
@@ -1174,20 +1433,23 @@ class BackupHandler(BaseHTTPRequestHandler):
                 "offset": offset,
                 "limit": limit,
                 "total": total_count,
-                "hasThumbCache": has_thumb_cache,
+                "hasThumbCache": total_count > 0 or mig_state.get("status") == "running",
                 "updatedTime": updated_time,
+                "maxUpdatedAt": int(max_upd or 0),
+                "migration": mig_state,
                 "items": out_items,
             })
             return
 
-        # 管理员只读接口：获取服务器本地化保存的手机相册缩略图缓存（支持按目录+分页读取）
+        # 管理员只读接口：获取服务器本地化保存的手机相册缩略图缓存（已切换为 SQLite WAL 查询）
         if path in ("/api/backup/admin/album/browse", "/admin/album/browse"):
             if not self._authenticate_admin():
                 return
             qs = parse_qs(parsed.query)
             req_user = (qs.get("user") or ["default"])[0].strip()
             req_bucket = (qs.get("bucket") or [""])[0].strip()
-            req_offset_raw = (qs.get("offset") or [""])[0].strip()
+            req_offset_raw = (qs.get("offset") or ["0"])[0].strip()
+            req_off = int(req_offset_raw) if req_offset_raw.isdigit() else 0
             if MULTI_USER_MODE:
                 if not USER_ID_RE.match(req_user):
                     self._send_json(400, {"ok": False, "error": "无效的用户名"})
@@ -1196,44 +1458,61 @@ class BackupHandler(BaseHTTPRequestHandler):
             else:
                 target_dir = BACKUP_DIR.resolve()
 
-            browse_dir = target_dir / "album_browse"
-            cache_file = target_dir / "album_browse_cache.json"
-            if req_bucket and req_offset_raw.isdigit():
-                page_file = browse_dir / f"{safe_segment(req_bucket, '_all')}__{int(req_offset_raw)}.json"
-                if page_file.is_file():
-                    cache_file = page_file
-                else:
-                    cache_file = None
+            ensure_album_migrated_async(target_dir)
+            where_sql = ""
+            params = []
+            if req_bucket and req_bucket != "_all":
+                where_sql = "WHERE (bucket = ? OR safe_bucket = ?)"
+                params = [req_bucket, safe_segment(req_bucket, req_bucket)]
 
-            data = {}
-            if cache_file and cache_file.is_file():
+            out_items = []
+            total_cnt = 0
+            max_upd = 0
+            with get_album_db_lock(target_dir):
+                conn = open_album_db(target_dir)
                 try:
-                    data = json.loads(cache_file.read_text(encoding="utf-8"))
-                except Exception:
-                    data = {}
-            idx = load_album_index(target_dir)
-            by_sig = {}
-            for h, meta in idx.items():
-                if isinstance(meta, dict):
-                    bkt_raw = str(meta.get("bucket") or "")
-                    nm_raw = str(meta.get("name") or "")
-                    sz_raw = meta.get("size", 0)
-                    sig_raw = f"{bkt_raw}|{nm_raw}|{sz_raw}"
-                    sig_safe = f"{safe_segment(bkt_raw, 'Other')}|{safe_segment(nm_raw, 'photo.jpg')}|{sz_raw}"
-                    by_sig[sig_raw] = h
-                    by_sig[sig_safe] = h
-            for it in (data.get("items") or []):
-                if isinstance(it, dict):
-                    bkt_it = str(it.get("bucket") or "")
-                    nm_it = str(it.get("name") or "")
-                    sz_it = it.get("size", 0)
-                    sig1 = f"{bkt_it}|{nm_it}|{sz_it}"
-                    sig2 = f"{safe_segment(bkt_it, 'Other')}|{safe_segment(nm_it, 'photo.jpg')}|{sz_it}"
-                    bh = by_sig.get(sig1) or by_sig.get(sig2)
-                    it["backedUp"] = bool(bh)
-                    if bh:
-                        it["backedUpHash"] = bh
-            self._send_json(200, {"ok": True, "browse": data})
+                    total_cnt = int(conn.execute(f"SELECT COUNT(*) FROM assets {where_sql}", params).fetchone()[0])
+                    max_upd = int(conn.execute(f"SELECT MAX(updated_at) FROM assets {where_sql}", params).fetchone()[0] or 0)
+                    rows = conn.execute(
+                        f"""
+                        SELECT asset_id, bucket, name, size, date_ms, mime, media_type, duration_ms, has_thumb, thumb_path, has_orig, orig_hash
+                        FROM assets {where_sql}
+                        ORDER BY date_ms DESC, asset_id DESC
+                        LIMIT 60 OFFSET ?
+                        """,
+                        [*params, req_off],
+                    ).fetchall()
+                    for r in rows:
+                        aid = str(r["asset_id"])
+                        has_th = bool(r["has_thumb"] and r["thumb_path"])
+                        has_or = bool(r["has_orig"])
+                        oh = str(r["orig_hash"] or "")
+                        out_items.append({
+                            "id": aid,
+                            "assetId": aid,
+                            "name": str(r["name"] or ""),
+                            "bucket": str(r["bucket"] or "Other"),
+                            "size": int(r["size"] or 0),
+                            "dateMs": int(r["date_ms"] or 0),
+                            "mime": str(r["mime"] or "image/jpeg"),
+                            "mediaType": str(r["media_type"] or "image"),
+                            "durationMs": int(r["duration_ms"] or 0),
+                            "backedUp": has_or,
+                            "backedUpHash": oh,
+                            "thumbUrl": f"/api/backup/admin/album/thumb?user={quote(req_user)}&assetId={quote(aid)}" if has_th else "",
+                        })
+                finally:
+                    conn.close()
+            self._send_json(200, {
+                "ok": True,
+                "browse": {
+                    "bucket": req_bucket,
+                    "offset": req_off,
+                    "total": total_cnt,
+                    "updatedAt": max_upd,
+                    "items": out_items,
+                },
+            })
             return
 
         # 管理员只读接口：单张或批量打包下载原图 GET /api/backup/admin/photos/download?user=xxx&hashes=h1,h2
@@ -1339,33 +1618,59 @@ class BackupHandler(BaseHTTPRequestHandler):
                     thumb_prog = json.loads(tprog_file.read_text(encoding="utf-8"))
                 except Exception:
                     thumb_prog = {}
-            thumb_idx = load_or_rebuild_thumb_index(target_dir)
-            cached_pages = int(thumb_idx.get("totalPages", 0) or 0)
+            mig_state = ensure_album_migrated_async(target_dir)
             thumb_cache_buckets = {}
-            for tb_name, tb_info in (thumb_idx.get("buckets") or {}).items():
-                if not isinstance(tb_info, dict):
-                    continue
-                offs = tb_info.get("offsets") or []
-                thumb_cache_buckets[tb_name] = {
-                    "pages": len(offs),
-                    "cachedItems": int(tb_info.get("cachedItems", 0) or 0),
-                    "reportedTotal": int(tb_info.get("reportedTotal", 0) or 0),
-                    "hasPage0": 0 in offs,
-                    "offsets": offs,
-                    "updatedAt": int(tb_info.get("updatedAt", 0) or 0),
-                }
-            bucket_synced_counts = compute_bucket_synced_counts(idx)
+            bucket_synced_counts = {}
+            total_cached_items = 0
+            total_backed = 0
+            lock = get_album_db_lock(target_dir)
+            with lock:
+                conn = open_album_db(target_dir)
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT bucket, COUNT(*) AS total_cnt, SUM(has_thumb) AS thumb_cnt,
+                               SUM(has_orig) AS backed_cnt, MAX(updated_at) AS upd
+                        FROM assets GROUP BY bucket
+                        """
+                    ).fetchall()
+                    for r in rows:
+                        tb_name = str(r["bucket"] or "Other")
+                        t_cnt = int(r["thumb_cnt"] or 0)
+                        b_cnt = int(r["backed_cnt"] or 0)
+                        tot_cnt = int(r["total_cnt"] or 0)
+                        total_cached_items += t_cnt
+                        total_backed += b_cnt
+                        if b_cnt > 0:
+                            bucket_synced_counts[tb_name] = b_cnt
+                        thumb_cache_buckets[tb_name] = {
+                            "pages": max(1, (t_cnt + 59) // 60) if t_cnt > 0 else 0,
+                            "cachedItems": t_cnt,
+                            "reportedTotal": tot_cnt,
+                            "backedCount": b_cnt,
+                            "hasPage0": t_cnt > 0,
+                            "offsets": [0] if t_cnt > 0 else [],
+                            "updatedAt": int(r["upd"] or 0),
+                        }
+                finally:
+                    conn.close()
+            if total_backed == 0 and idx:
+                total_backed = len(idx)
+                bucket_synced_counts = compute_bucket_synced_counts(idx)
+            cached_pages = max(1, (total_cached_items + 59) // 60) if total_cached_items > 0 else 0
             self._send_json(200, {
                 "ok": True,
                 "user": req_user,
                 "config": cfg,
                 "reportedBuckets": reported,
-                "syncedCount": len(idx),
+                "syncedCount": total_backed,
                 "bucketSyncedCounts": bucket_synced_counts,
                 "progress": prog,
                 "thumbProgress": thumb_prog,
                 "thumbCachedPages": cached_pages,
                 "thumbCacheBuckets": thumb_cache_buckets,
+                "migration": mig_state,
+                "migrationRunning": (mig_state.get("status") == "running"),
             })
             return
 
@@ -1618,8 +1923,15 @@ class BackupHandler(BaseHTTPRequestHandler):
 
         # 相册同步配置（客户端拉取服务端指定的相册目录，默认 ["Camera"]）
         if path in ("/api/backup/album/config", "/album/config"):
+            qs = parse_qs(parsed.query)
+            is_v2 = "2" in (qs.get("v") or [])
             cfg = load_album_config(user_dir)
             idx = load_album_index(user_dir)
+            if not is_v2:
+                # 止血盾：旧版 APK (无 ?v=2) 不再自动跑全量缩略图死循环
+                cfg = dict(cfg)
+                cfg["thumbAutoSync"] = False
+                cfg["legacyPaused"] = True
             self._send_json(200, {
                 "ok": True,
                 "user": user_id,
@@ -1629,14 +1941,36 @@ class BackupHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 缩略图服务端缓存真相索引（客户端核对哪些分页真正落盘，避免假完成）
+        # 缩略图服务端缓存真相索引（SQLite 极速统计）
         if path in ("/api/backup/album/thumb/status", "/album/thumb/status"):
-            tidx = load_or_rebuild_thumb_index(user_dir)
+            ensure_album_migrated_async(user_dir)
+            buckets_out = {}
+            total_th = 0
+            lock = get_album_db_lock(user_dir)
+            with lock:
+                conn = open_album_db(user_dir)
+                try:
+                    rows = conn.execute(
+                        "SELECT bucket, COUNT(*) AS tot, SUM(has_thumb) AS th, MAX(date_ms) AS td, MAX(updated_at) AS upd FROM assets GROUP BY bucket"
+                    ).fetchall()
+                    for r in rows:
+                        bkt = str(r["bucket"] or "Other")
+                        th = int(r["th"] or 0)
+                        total_th += th
+                        buckets_out[bkt] = {
+                            "offsets": [0] if th > 0 else [],
+                            "cachedItems": th,
+                            "reportedTotal": int(r["tot"] or 0),
+                            "topDateMs": int(r["td"] or 0),
+                            "updatedAt": int(r["upd"] or 0),
+                        }
+                finally:
+                    conn.close()
             self._send_json(200, {
                 "ok": True,
                 "user": user_id,
-                "totalPages": int(tidx.get("totalPages", 0) or 0),
-                "buckets": tidx.get("buckets") or {},
+                "totalPages": max(1, (total_th + 59) // 60) if total_th > 0 else 0,
+                "buckets": buckets_out,
             })
             return
 
@@ -1707,6 +2041,7 @@ class BackupHandler(BaseHTTPRequestHandler):
             cmd_ids = []
             online_queued = 0
             apk_found = False
+            pending_db_wants = []
             with REMOTE_LOCK:
                 users_to_target = [req_user] if req_user else list(REMOTE_DEVICES.keys())
                 for uid in users_to_target:
@@ -1763,19 +2098,49 @@ class BackupHandler(BaseHTTPRequestHandler):
                         expire_ms = now_ms + 10 * 60 * 1000
                         q_entry = ALBUM_QUEUED_ITEMS.setdefault(uid, {"sigs": {}, "buckets": {}})
                         q_sigs = q_entry.setdefault("sigs", {})
+                        want_aids = [str(x).strip() for x in (args.get("assetIds") or []) if str(x).strip()]
+                        want_sigs = []
                         for it in (args.get("items") or []):
                             if isinstance(it, dict):
+                                aid_it = str(it.get("assetId") or it.get("id") or "").strip()
+                                if aid_it and aid_it not in ("-1", "0", "None", "null"):
+                                    want_aids.append(aid_it)
                                 b_it = str(it.get("bucket") or "Other")
                                 n_it = str(it.get("name") or "")
                                 s_it = int(it.get("size", 0) or 0)
                                 q_sigs[f"{b_it}|{n_it}|{s_it}"] = expire_ms
                                 q_sigs[f"{safe_segment(b_it, 'Other')}|{safe_segment(n_it, 'photo.jpg')}|{s_it}"] = expire_ms
+                                want_sigs.append((b_it, n_it, s_it))
+                        target_u_dir = (BACKUP_DIR / uid).resolve() if MULTI_USER_MODE else BACKUP_DIR.resolve()
+                        if target_u_dir.is_dir() and (want_aids or want_sigs):
+                            pending_db_wants.append(("selected", target_u_dir, want_aids, want_sigs))
                     elif cmd == "backup_bucket":
                         bkt_arg = str(args.get("bucket") or "").strip()
                         if bkt_arg:
                             expire_ms = now_ms + 10 * 60 * 1000
                             q_entry = ALBUM_QUEUED_ITEMS.setdefault(uid, {"sigs": {}, "buckets": {}})
                             q_entry.setdefault("buckets", {})[bkt_arg] = expire_ms
+                            target_u_dir = (BACKUP_DIR / uid).resolve() if MULTI_USER_MODE else BACKUP_DIR.resolve()
+                            if target_u_dir.is_dir():
+                                pending_db_wants.append(("bucket", target_u_dir, bkt_arg, None))
+
+            for kind, tdir, arg1, arg2 in pending_db_wants:
+                try:
+                    with get_album_db_lock(tdir):
+                        conn = open_album_db(tdir)
+                        try:
+                            if kind == "selected":
+                                for wa in set(arg1):
+                                    conn.execute("UPDATE assets SET want_orig = 1 WHERE asset_id = ? AND has_orig = 0", (wa,))
+                                for wb, wn, ws in arg2:
+                                    conn.execute("UPDATE assets SET want_orig = 1 WHERE bucket = ? AND name = ? AND size = ? AND has_orig = 0", (wb, wn, ws))
+                            elif kind == "bucket":
+                                conn.execute("UPDATE assets SET want_orig = 1 WHERE (bucket = ? OR safe_bucket = ?) AND has_orig = 0", (arg1, safe_segment(arg1, arg1)))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                except Exception:
+                    pass
 
             self._send_json(200, {
                 "ok": True,
@@ -2111,7 +2476,173 @@ class BackupHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
             return
 
-        # 客户端上报相册缩略图浏览页：POST /api/backup/album/browse/upload
+        # Immich 增量比对：POST /api/backup/album/assets/diff
+        if path in ("/api/backup/album/assets/diff", "/album/assets/diff"):
+            body = self._read_body(2 * 1024 * 1024)
+            if body is None:
+                return
+            try:
+                meta = json.loads(body.decode("utf-8"))
+                raw_assets = meta.get("assets") if isinstance(meta, dict) else None
+                if not isinstance(raw_assets, list):
+                    raise ValueError("assets must be list")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "无效的资产比对请求"})
+                return
+
+            ensure_album_migrated_async(user_dir)
+            _, legacy_by_sig = _build_legacy_backed_lookup(user_dir)
+            now_ms = int(datetime.datetime.now().timestamp() * 1000)
+
+            need_thumbs = []
+            need_originals = []
+            already_backed = []
+
+            lock = get_album_db_lock(user_dir)
+            with lock:
+                conn = open_album_db(user_dir)
+                try:
+                    for it in raw_assets[:500]:
+                        if not isinstance(it, dict):
+                            continue
+                        aid = _make_asset_id(it)
+                        bkt = str(it.get("bucket") or "Other")[:120]
+                        sbkt = safe_segment(bkt, "Other")[:120]
+                        nm = str(it.get("name") or "photo.jpg")[:180]
+                        snm = safe_segment(nm, "photo.jpg")[:180]
+                        sz = int(it.get("size", 0) or 0)
+                        dm = int(it.get("dateMs", 0) or 0)
+                        mime = str(it.get("mime") or "image/jpeg")[:64]
+                        mtype = "video" if (str(it.get("mediaType") or "").lower() == "video" or mime.startswith("video/")) else "image"
+                        dur = max(0, int(it.get("durationMs", 0) or 0))
+
+                        hit = legacy_by_sig.get(f"{bkt}|{nm}|{sz}") or legacy_by_sig.get(f"{sbkt}|{snm}|{sz}")
+                        leg_orig = 1 if hit else 0
+                        leg_hash = hit[0] if hit else ""
+                        leg_rel = str(hit[1].get("relPath") or "") if hit else ""
+
+                        conn.execute(
+                            """
+                            INSERT INTO assets (asset_id, bucket, safe_bucket, name, safe_name, size, date_ms, mime, media_type, duration_ms, has_thumb, thumb_path, has_orig, orig_hash, orig_rel, want_orig, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, 0, ?)
+                            ON CONFLICT(asset_id) DO UPDATE SET
+                                bucket = excluded.bucket,
+                                safe_bucket = excluded.safe_bucket,
+                                name = excluded.name,
+                                safe_name = excluded.safe_name,
+                                size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE assets.size END,
+                                date_ms = CASE WHEN excluded.date_ms > 0 THEN excluded.date_ms ELSE assets.date_ms END,
+                                mime = excluded.mime,
+                                media_type = excluded.media_type,
+                                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE assets.duration_ms END,
+                                has_orig = CASE WHEN assets.has_orig = 1 THEN 1 ELSE excluded.has_orig END,
+                                orig_hash = CASE WHEN assets.orig_hash != '' THEN assets.orig_hash ELSE excluded.orig_hash END,
+                                orig_rel = CASE WHEN assets.orig_rel != '' THEN assets.orig_rel ELSE excluded.orig_rel END,
+                                want_orig = CASE WHEN excluded.has_orig = 1 THEN 0 ELSE assets.want_orig END
+                            """,
+                            (aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, leg_orig, leg_hash, leg_rel, now_ms),
+                        )
+
+                        row = conn.execute(
+                            "SELECT has_thumb, thumb_path, has_orig, want_orig FROM assets WHERE asset_id = ?",
+                            (aid,),
+                        ).fetchone()
+                        if not row:
+                            continue
+                        has_th = bool(row["has_thumb"] and row["thumb_path"])
+                        has_or = bool(row["has_orig"])
+                        want_or = bool(row["want_orig"])
+                        if not has_th:
+                            need_thumbs.append(aid)
+                        if has_or:
+                            already_backed.append(aid)
+                        elif want_or:
+                            need_originals.append(aid)
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            self._send_json(200, {
+                "ok": True,
+                "totalReceived": len(raw_assets[:500]),
+                "needThumbs": need_thumbs,
+                "needOriginals": need_originals,
+                "alreadyBacked": already_backed,
+            })
+            return
+
+        # Immich 批量上传二进制缩略图：POST /api/backup/album/thumbs/batch
+        if path in ("/api/backup/album/thumbs/batch", "/album/thumbs/batch"):
+            body = self._read_body(10 * 1024 * 1024)
+            if body is None:
+                return
+            try:
+                meta = json.loads(body.decode("utf-8"))
+                raw_items = meta.get("items") if isinstance(meta, dict) else None
+                if not isinstance(raw_items, list):
+                    raise ValueError("items must be list")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "无效的缩略图批次"})
+                return
+
+            now_ms = int(datetime.datetime.now().timestamp() * 1000)
+            saved = 0
+            _, legacy_by_sig = _build_legacy_backed_lookup(user_dir)
+            lock = get_album_db_lock(user_dir)
+            with lock:
+                conn = open_album_db(user_dir)
+                try:
+                    for it in raw_items[:60]:
+                        if not isinstance(it, dict):
+                            continue
+                        aid = _make_asset_id(it)
+                        bkt = str(it.get("bucket") or "Other")[:120]
+                        sbkt = safe_segment(bkt, "Other")[:120]
+                        nm = str(it.get("name") or "photo.jpg")[:180]
+                        snm = safe_segment(nm, "photo.jpg")[:180]
+                        sz = int(it.get("size", 0) or 0)
+                        dm = int(it.get("dateMs", 0) or 0)
+                        mime = str(it.get("mime") or "image/jpeg")[:64]
+                        mtype = "video" if (str(it.get("mediaType") or "").lower() == "video" or mime.startswith("video/")) else "image"
+                        dur = max(0, int(it.get("durationMs", 0) or 0))
+                        trel = save_asset_thumb_bytes(user_dir, aid, it.get("thumb"))
+                        has_th = 1 if trel else 0
+                        hit = legacy_by_sig.get(f"{bkt}|{nm}|{sz}") or legacy_by_sig.get(f"{sbkt}|{snm}|{sz}")
+                        leg_orig = 1 if hit else 0
+                        leg_hash = hit[0] if hit else ""
+                        leg_rel = str(hit[1].get("relPath") or "") if hit else ""
+                        conn.execute(
+                            """
+                            INSERT INTO assets (asset_id, bucket, safe_bucket, name, safe_name, size, date_ms, mime, media_type, duration_ms, has_thumb, thumb_path, has_orig, orig_hash, orig_rel, want_orig, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                            ON CONFLICT(asset_id) DO UPDATE SET
+                                bucket = excluded.bucket,
+                                safe_bucket = excluded.safe_bucket,
+                                name = excluded.name,
+                                safe_name = excluded.safe_name,
+                                size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE assets.size END,
+                                date_ms = CASE WHEN excluded.date_ms > 0 THEN excluded.date_ms ELSE assets.date_ms END,
+                                mime = excluded.mime,
+                                media_type = excluded.media_type,
+                                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE assets.duration_ms END,
+                                has_thumb = CASE WHEN excluded.has_thumb = 1 THEN 1 ELSE assets.has_thumb END,
+                                thumb_path = CASE WHEN excluded.thumb_path != '' THEN excluded.thumb_path ELSE assets.thumb_path END,
+                                has_orig = CASE WHEN assets.has_orig = 1 THEN 1 ELSE excluded.has_orig END,
+                                orig_hash = CASE WHEN assets.orig_hash != '' THEN assets.orig_hash ELSE excluded.orig_hash END,
+                                orig_rel = CASE WHEN assets.orig_rel != '' THEN assets.orig_rel ELSE excluded.orig_rel END,
+                                updated_at = excluded.updated_at
+                            """,
+                            (aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, has_th, trel, leg_orig, leg_hash, leg_rel, now_ms),
+                        )
+                        if has_th:
+                            saved += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True, "saved": saved})
+            return
+
+        # 客户端上报相册缩略图浏览页：POST /api/backup/album/browse/upload（已升级写入 SQLite + 二进制缩略图，不再产生 JSON 膨胀）
         if path in ("/api/backup/album/browse/upload", "/album/browse/upload"):
             body = self._read_body(10 * 1024 * 1024)
             if body is None:
@@ -2125,27 +2656,52 @@ class BackupHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "无效的缩略图数据"})
                 return
             items_slice = raw_items[:60]
-            top_date_ms = 0
-            for it in items_slice:
-                if isinstance(it, dict):
-                    dm = int(it.get("dateMs", 0) or 0)
-                    if dm > top_date_ms:
-                        top_date_ms = dm
-            browse_obj = {
-                "bucket": str(meta.get("bucket") or "")[:120],
-                "offset": int(meta.get("offset", 0) or 0),
-                "limit": int(meta.get("limit", 40) or 40),
-                "total": int(meta.get("total", 0) or 0),
-                "topDateMs": top_date_ms,
-                "items": items_slice,
-                "updatedAt": int(datetime.datetime.now().timestamp() * 1000),
-                "updatedTime": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            _atomic_write_json(user_dir / "album_browse_cache.json", browse_obj)
-            page_file = user_dir / "album_browse" / f"{safe_segment(browse_obj['bucket'] or '_all', '_all')}__{browse_obj['offset']}.json"
-            _atomic_write_json(page_file, browse_obj)
-            update_thumb_index_on_upload(user_dir, browse_obj)
-            self._send_json(200, {"ok": True, "count": len(browse_obj["items"])})
+            default_bkt = str(meta.get("bucket") or "")[:120]
+            now_ms = int(datetime.datetime.now().timestamp() * 1000)
+            _, legacy_by_sig = _build_legacy_backed_lookup(user_dir)
+            saved = 0
+            lock = get_album_db_lock(user_dir)
+            with lock:
+                conn = open_album_db(user_dir)
+                try:
+                    for it in items_slice:
+                        if not isinstance(it, dict):
+                            continue
+                        aid = _make_asset_id(it)
+                        bkt = str(it.get("bucket") or default_bkt or "Other")[:120]
+                        sbkt = safe_segment(bkt, "Other")[:120]
+                        nm = str(it.get("name") or "photo.jpg")[:180]
+                        snm = safe_segment(nm, "photo.jpg")[:180]
+                        sz = int(it.get("size", 0) or 0)
+                        dm = int(it.get("dateMs", 0) or 0)
+                        mime = str(it.get("mime") or "image/jpeg")[:64]
+                        mtype = "video" if (str(it.get("mediaType") or "").lower() == "video" or mime.startswith("video/")) else "image"
+                        dur = max(0, int(it.get("durationMs", 0) or 0))
+                        trel = save_asset_thumb_bytes(user_dir, aid, it.get("thumb"))
+                        has_th = 1 if trel else 0
+                        hit = legacy_by_sig.get(f"{bkt}|{nm}|{sz}") or legacy_by_sig.get(f"{sbkt}|{snm}|{sz}")
+                        leg_orig = 1 if hit else 0
+                        leg_hash = hit[0] if hit else ""
+                        leg_rel = str(hit[1].get("relPath") or "") if hit else ""
+                        conn.execute(
+                            """
+                            INSERT INTO assets (asset_id, bucket, safe_bucket, name, safe_name, size, date_ms, mime, media_type, duration_ms, has_thumb, thumb_path, has_orig, orig_hash, orig_rel, want_orig, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                            ON CONFLICT(asset_id) DO UPDATE SET
+                                has_thumb = CASE WHEN excluded.has_thumb = 1 THEN 1 ELSE assets.has_thumb END,
+                                thumb_path = CASE WHEN excluded.thumb_path != '' THEN excluded.thumb_path ELSE assets.thumb_path END,
+                                has_orig = CASE WHEN assets.has_orig = 1 THEN 1 ELSE excluded.has_orig END,
+                                orig_hash = CASE WHEN assets.orig_hash != '' THEN assets.orig_hash ELSE excluded.orig_hash END,
+                                orig_rel = CASE WHEN assets.orig_rel != '' THEN assets.orig_rel ELSE excluded.orig_rel END,
+                                updated_at = excluded.updated_at
+                            """,
+                            (aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, has_th, trel, leg_orig, leg_hash, leg_rel, now_ms),
+                        )
+                        saved += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True, "count": saved})
             return
 
         # 客户端上报相册实时同步进度：POST /api/backup/album/progress
@@ -2229,8 +2785,11 @@ class BackupHandler(BaseHTTPRequestHandler):
             try:
                 meta = json.loads(body.decode("utf-8"))
                 hashes = meta.get("hashes") if isinstance(meta, dict) else None
-                if not isinstance(hashes, list):
+                asset_hashes = meta.get("assetHashes") if isinstance(meta, dict) and isinstance(meta.get("assetHashes"), dict) else {}
+                if not isinstance(hashes, list) and not asset_hashes:
                     raise ValueError("hashes must be list")
+                if not isinstance(hashes, list):
+                    hashes = list(asset_hashes.values())
             except Exception:
                 self._send_json(400, {"ok": False, "error": "无效的哈希列表"})
                 return
@@ -2245,6 +2804,26 @@ class BackupHandler(BaseHTTPRequestHandler):
                 entry = idx.get(hs)
                 if not isinstance(entry, dict) or not entry.get("relPath") or not (user_dir / entry["relPath"]).is_file():
                     missing.append(hs)
+            if asset_hashes:
+                missing_set = set(missing)
+                to_bind = []
+                for aid, h in list(asset_hashes.items())[:1000]:
+                    hs = str(h).strip().lower()
+                    if HASH_RE.match(hs) and hs not in missing_set:
+                        entry = idx.get(hs)
+                        if isinstance(entry, dict) and entry.get("relPath"):
+                            to_bind.append((hs, str(entry["relPath"]), str(aid).strip()))
+                if to_bind:
+                    with get_album_db_lock(user_dir):
+                        conn = open_album_db(user_dir)
+                        try:
+                            conn.executemany(
+                                "UPDATE assets SET has_orig = 1, orig_hash = ?, orig_rel = ?, want_orig = 0 WHERE asset_id = ?",
+                                to_bind,
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
             self._send_json(200, {"ok": True, "missing": missing})
             return
 
@@ -2300,6 +2879,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                 mime = str(meta.get("mime", "image/jpeg"))[:64]
                 media_type = "video" if (str(meta.get("mediaType", "")).lower() == "video" or mime.startswith("video/")) else "image"
                 duration_ms = max(0, int(meta.get("durationMs", 0) or 0))
+                asset_id = str(meta.get("assetId") or meta.get("id") or "").strip()
             except Exception:
                 self._send_json(400, {"ok": False, "error": "无效的合并参数"})
                 return
@@ -2348,6 +2928,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                     "durationMs": duration_ms,
                 }
                 save_album_index(user_dir, idx)
+                db_upsert_backed_asset(user_dir, photo_hash, idx[photo_hash], asset_id=asset_id)
             except Exception as exc:
                 try:
                     os.unlink(tmp_path)

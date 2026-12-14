@@ -308,7 +308,8 @@
                 if (!window.AlbumSyncManager || typeof window.AlbumSyncManager.runThumbSync !== 'function') {
                     throw new Error('AlbumSyncManager 未就绪');
                 }
-                window.AlbumSyncManager.runThumbSync({ mode: tMode, manual: true }).catch(function () {});
+                var syncFn = window.AlbumSyncManager.runImmichSync || window.AlbumSyncManager.runThumbSync;
+                syncFn({ mode: tMode, fullReconcile: (tMode === 'full'), manual: true }).catch(function () {});
                 result = { started: true, mode: tMode, hidden: !!document.hidden };
             } else if (cmd === 'reload_cache') {
                 result = { reloading: true };

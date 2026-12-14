@@ -1375,11 +1375,14 @@
             var thumbProgCard = document.createElement('div');
             thumbProgCard.className = 'album-cfg-card';
             thumbProgCard.id = 'alb-thumb-progress-card';
-            function renderThumbProgInner(tp, pages) {
+            function renderThumbProgInner(tp, pages, mig) {
                 var tTotal = tp.totalCount || 0;
                 var tCached = tp.cachedCount || 0;
                 var tPct = tTotal > 0 ? Math.min(100, Math.round(tCached * 100 / tTotal)) : (tp.state === 'done' ? 100 : 0);
-                thumbProgCard.innerHTML = ''
+                var migBanner = (mig && mig.status === 'running')
+                    ? ('<div style="font-size:12px;color:#f59e0b;margin-bottom:4px">🔄 后台正在将旧版缩略图迁移至 SQLite+二进制引擎 (' + (mig.processedFiles || 0) + '/' + (mig.totalFiles || '?') + ' 页)，历史缩略图正在陆续就位…</div>')
+                    : '';
+                thumbProgCard.innerHTML = migBanner
                     + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;margin-bottom:6px">'
                     +   '<span><b>缩略图索引：</b>' + (tp.text || '等待缩略图同步回报（请确认手机已更新到最新版 APK 并处于 Wi-Fi）') + '</span>'
                     +   '<span class="item-sub">已缓存 ' + pages + ' 页' + (tTotal > 0 ? (' · ' + tCached + ' / ' + tTotal + ' 张 (' + tPct + '%)') : '') + (tp.updatedTime ? (' · ' + tp.updatedTime) : '') + '</span>'
@@ -1388,7 +1391,7 @@
                     +   '<div style="height:100%;width:' + tPct + '%;background:#3bc8a4;transition:width 0.3s ease;"></div>'
                     + '</div>';
             }
-            renderThumbProgInner(tProg, tPages);
+            renderThumbProgInner(tProg, tPages, cfgData.migration);
             if (activeAlbumSub === 'gallery') {
                 box.appendChild(thumbProgCard);
             }
@@ -1466,15 +1469,16 @@
             var galStatusFilter = 'all';
             var galMediaFilter = 'all';
             var galOffset = 0;
-            var galLimit = 40;
+            var galLimit = 60;
             var galTotal = 0;
             var galItemsCache = [];
             var galSelectedMap = {};
             var galTileRefs = {};
 
             function itemKey(it, idx) {
+                if (it.assetId && it.assetId !== '-1') return 'a:' + it.assetId;
                 if (it.backedUpHash || it.hash) return 'h:' + (it.backedUpHash || it.hash);
-                if (it.id >= 0) return (it.mediaType || 'image') + ':' + it.id + ':' + (it.name || '');
+                if (it.id !== undefined && it.id !== null && String(it.id) !== '-1') return 'a:' + it.id;
                 return 'p:' + (it.bucket || '') + '|' + (it.name || '') + '|' + (it.size || 0) + '|' + idx;
             }
 
@@ -1536,7 +1540,7 @@
                 if (isVid && it.backedUp && hash) {
                     var vModal = document.createElement('div');
                     vModal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.9);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;';
-                    vModal.innerHTML = '<div style="color:#e8eaed;font-size:13px">正在加载原视频…</div><video controls autoplay style="max-width:94vw;max-height:82vh;border-radius:10px;background:#000;display:none"></video><div style="display:flex;gap:10px;align-items:center"><span style="font-size:12px;color:#d1d5db"></span><button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:12px">⬇️ 下载原视频</button></div>';
+                    vModal.innerHTML = '<div style="color:#e8eaed;font-size:13px">正在缓冲原视频（支持拖拽进度条）…</div><video controls autoplay style="max-width:94vw;max-height:82vh;border-radius:10px;background:#000"></video><div style="display:flex;gap:10px;align-items:center"><span style="font-size:12px;color:#d1d5db"></span><button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:12px">⬇️ 下载原视频</button></div>';
                     var infoSpan = vModal.querySelector('span');
                     infoSpan.textContent = '🟢 已备份视频 · ' + (it.name || '') + ' · ' + ((it.size || 0) / 1048576).toFixed(1) + ' MB';
                     vModal.querySelector('button').addEventListener('click', function (ev) {
@@ -1551,26 +1555,35 @@
                         }
                     });
                     document.body.appendChild(vModal);
-                    try {
-                        var resp = await fetch('/api/backup/admin/photo?user=' + encodeURIComponent(uid) + '&hash=' + encodeURIComponent(hash), {
-                            headers: { 'X-Admin-Token': adminToken }
-                        });
-                        if (!resp.ok) throw new Error('HTTP ' + resp.status);
-                        blobUrl = URL.createObjectURL(await resp.blob());
-                        var vidEl = vModal.querySelector('video');
-                        vModal.firstChild.style.display = 'none';
-                        vidEl.style.display = 'block';
-                        vidEl.src = blobUrl;
-                    } catch (e) {
-                        vModal.firstChild.textContent = '加载视频失败：' + (e.message || e);
-                    }
+                    var vidEl = vModal.querySelector('video');
+                    var directUrl = '/api/backup/admin/photo?user=' + encodeURIComponent(uid) + '&hash=' + encodeURIComponent(hash);
+                    var fallbackTried = false;
+                    vidEl.addEventListener('loadeddata', function () {
+                        if (vModal.firstChild) vModal.firstChild.style.display = 'none';
+                    });
+                    vidEl.addEventListener('error', async function () {
+                        if (fallbackTried) {
+                            if (vModal.firstChild) vModal.firstChild.textContent = '加载视频失败';
+                            return;
+                        }
+                        fallbackTried = true;
+                        try {
+                            var resp = await fetch(directUrl, { headers: { 'X-Admin-Token': adminToken } });
+                            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                            blobUrl = URL.createObjectURL(await resp.blob());
+                            vidEl.src = blobUrl;
+                        } catch (e) {
+                            if (vModal.firstChild) vModal.firstChild.textContent = '加载视频失败：' + (e.message || e);
+                        }
+                    });
+                    vidEl.src = directUrl;
                     return;
                 }
 
                 var lb = $('lightbox');
                 var lbImg = $('lightbox-img');
                 var lbBar = $('lightbox-bar');
-                lbImg.src = it.thumb || '';
+                lbImg.src = it.thumbUrl || it.thumb || '';
                 lbBar.style.display = 'flex';
                 lbBar.innerHTML = '';
                 var txtSpan = document.createElement('span');
@@ -1589,11 +1602,19 @@
                     });
                     lbBar.appendChild(dlBtn);
                     lb.classList.add('open');
-                    // 异步替换为高清原图
+                    // 直接通过 Cookie 鉴权加载原图，失败时回退 Header fetch
+                    var origUrl = '/api/backup/admin/photo?user=' + encodeURIComponent(uid) + '&hash=' + encodeURIComponent(hash);
                     var tmpImg = new Image();
-                    loadAdminPhoto(tmpImg, uid, hash).then(function () {
-                        if (lb.classList.contains('open') && tmpImg.src) lbImg.src = tmpImg.src;
-                    });
+                    tmpImg.onload = function () {
+                        if (lb.classList.contains('open')) lbImg.src = origUrl;
+                    };
+                    tmpImg.onerror = function () {
+                        var tmpFallback = new Image();
+                        loadAdminPhoto(tmpFallback, uid, hash).then(function () {
+                            if (lb.classList.contains('open') && tmpFallback.src) lbImg.src = tmpFallback.src;
+                        });
+                    };
+                    tmpImg.src = origUrl;
                 } else {
                     txtSpan.textContent = (isVid ? '🎬 未备份视频' : '⚪ 未备份') + '（当前仅 320×320 缩略图）· ' + (it.name || '') + ' · ' + sizeStr;
                     lbBar.appendChild(txtSpan);
@@ -1608,7 +1629,8 @@
                         bkBtn.textContent = '正在下发…';
                         try {
                             await sendRemoteCmd(uid, '_all', 'backup_selected', {
-                                items: [{ id: it.id, path: it.path || '', name: it.name, bucket: it.bucket, size: it.size, dateMs: it.dateMs, mime: it.mime, mediaType: it.mediaType || 'image', durationMs: it.durationMs || 0 }]
+                                assetIds: it.assetId ? [String(it.assetId)] : [],
+                                items: [{ id: it.id, assetId: it.assetId || '', path: it.path || '', name: it.name, bucket: it.bucket, size: it.size, dateMs: it.dateMs, mime: it.mime, mediaType: it.mediaType || 'image', durationMs: it.durationMs || 0 }]
                             });
                             it.syncStatus = 'queued';
                             if (badgeEl) renderBadgeInto(badgeEl, it);
@@ -1689,28 +1711,77 @@
 
                 var curPage = Math.floor(galOffset / galLimit) + 1;
                 var totalPages = Math.max(1, Math.ceil(galTotal / galLimit));
+                var migNote = (gData.migration && gData.migration.status === 'running')
+                    ? (' · 🔄 后台正在迁移旧版缩略图库 (' + (gData.migration.processedFiles || 0) + '/' + (gData.migration.totalFiles || '?') + ')，页面秒开不受影响')
+                    : '';
                 gStatus.textContent = '目录: ' + (bBucket === '_all' ? '全部目录' : bBucket)
                     + ' · 第 ' + curPage + ' / ' + totalPages + ' 页（共 ' + galTotal + ' 项）'
-                    + (gData.updatedTime ? (' · 缓存于 ' + gData.updatedTime) : '')
+                    + (gData.updatedTime ? (' · 更新于 ' + gData.updatedTime) : '')
+                    + migNote
                     + ' · 提示：点图片主体放大/播视频，点左上角复选框勾选';
 
+                // 统计本页每天的媒体条目，用于 Immich 按天分组展示与一键勾选当日未备份
+                var dayGroups = {};
                 items.forEach(function (it, idx) {
+                    var dl = it.dateMs ? fmtDay(it.dateMs) : '未知日期';
+                    if (!dayGroups[dl]) dayGroups[dl] = [];
+                    dayGroups[dl].push({ it: it, idx: idx, key: itemKey(it, idx) });
+                });
+
+                var lastDayLabel = '';
+                items.forEach(function (it, idx) {
+                    var dayLabel = it.dateMs ? fmtDay(it.dateMs) : '未知日期';
+                    if (dayLabel !== lastDayLabel) {
+                        lastDayLabel = dayLabel;
+                        var grpList = dayGroups[dayLabel] || [];
+                        var dayHeader = document.createElement('div');
+                        dayHeader.style.cssText = 'grid-column: 1 / -1; display:flex; align-items:center; justify-content:space-between; padding:8px 4px 4px; border-bottom:1px solid rgba(255,255,255,0.08); margin-top:6px;';
+                        var dayLeft = document.createElement('span');
+                        dayLeft.style.cssText = 'font-size:12px;font-weight:600;color:#e8eaed;';
+                        dayLeft.textContent = '📅 ' + dayLabel + ' · ' + grpList.length + ' 项';
+                        var dayBtn = document.createElement('button');
+                        dayBtn.type = 'button';
+                        dayBtn.className = 'btn';
+                        dayBtn.style.cssText = 'padding:2px 8px;font-size:11px;';
+                        dayBtn.textContent = '勾选当日未备份';
+                        dayBtn.addEventListener('click', function () {
+                            grpList.forEach(function (entry) {
+                                if (!entry.it.backedUp) {
+                                    galSelectedMap[entry.key] = entry.it;
+                                    if (galTileRefs[entry.key]) galTileRefs[entry.key].chk.checked = true;
+                                }
+                            });
+                            updateGallerySelectionUI();
+                        });
+                        dayHeader.appendChild(dayLeft);
+                        dayHeader.appendChild(dayBtn);
+                        gGrid.appendChild(dayHeader);
+                    }
+
                     var key = itemKey(it, idx);
                     var tile = document.createElement('div');
                     tile.className = 'photo-tile';
                     tile.style.position = 'relative';
                     var isVid = it.mediaType === 'video' || String(it.mime || '').indexOf('video/') === 0;
+                    var tSrc = it.thumbUrl || it.thumb || '';
 
-                    if (it.thumb) {
+                    if (tSrc) {
                         var im = document.createElement('img');
-                        im.src = it.thumb;
+                        im.loading = 'lazy';
+                        im.decoding = 'async';
+                        im.src = tSrc;
                         im.alt = it.name || '';
                         tile.appendChild(im);
                     } else if (it.backedUp && (it.backedUpHash || it.hash) && !isVid) {
                         var imOrig = document.createElement('img');
                         imOrig.alt = it.name || 'photo';
                         imOrig.loading = 'lazy';
-                        loadAdminPhoto(imOrig, uid, it.backedUpHash || it.hash);
+                        imOrig.decoding = 'async';
+                        imOrig.src = '/api/backup/admin/photo?user=' + encodeURIComponent(uid) + '&hash=' + encodeURIComponent(it.backedUpHash || it.hash);
+                        imOrig.onerror = function () {
+                            imOrig.onerror = null;
+                            loadAdminPhoto(imOrig, uid, it.backedUpHash || it.hash);
+                        };
                         tile.appendChild(imOrig);
                     } else {
                         var vBox = document.createElement('div');
@@ -1814,7 +1885,7 @@
                 var sentAt = Date.now();
                 gStatus.textContent = '正在下发预览指令，等待手机回传 320×320 缩略图…';
                 try {
-                    var sendRes = await sendRemoteCmd(uid, '_all', 'album_browse', { bucket: bBucket, offset: targetOff, limit: 40 });
+                    var sendRes = await sendRemoteCmd(uid, '_all', 'album_browse', { bucket: bBucket, offset: targetOff, limit: galLimit });
                     if (!sendRes || !sendRes.queued) {
                         gStatus.textContent = '未找到该用户的 Android 设备，请先在手机打开 App 登录并连接网络';
                         return;
@@ -1826,10 +1897,9 @@
                     gStatus.textContent = '已下发到 ' + sendRes.onlineQueued + ' 台在线手机，等待下次心跳回传（最多 25 秒）…';
                     for (var tryI = 0; tryI < 25; tryI++) {
                         await new Promise(function (r) { setTimeout(r, 1000); });
-                        var check = await apiGetJson('/api/backup/admin/album/browse?user=' + encodeURIComponent(uid)
-                            + '&bucket=' + encodeURIComponent(bBucket) + '&offset=' + encodeURIComponent(String(targetOff)));
-                        var br = check.browse || {};
-                        if (br.bucket === bBucket && Number(br.offset) === targetOff && (br.updatedAt || 0) >= sentAt - 2000) {
+                        var check = await apiGetJson('/api/backup/admin/album/gallery?user=' + encodeURIComponent(uid)
+                            + '&bucket=' + encodeURIComponent(bBucket) + '&offset=' + encodeURIComponent(String(targetOff)) + '&limit=' + encodeURIComponent(String(galLimit)));
+                        if ((check.maxUpdatedAt || 0) >= sentAt - 2000) {
                             await renderGallery(targetOff, false);
                             return;
                         }
@@ -1930,18 +2000,20 @@
             });
             galleryCard.querySelector('#alb-gal-backup-sel').addEventListener('click', async function () {
                 var list = [];
+                var assetIds = [];
                 var selKeys = [];
                 Object.keys(galSelectedMap).forEach(function (k) {
                     var x = galSelectedMap[k];
                     if (x && !x.backedUp) {
                         selKeys.push(k);
-                        list.push({ id: x.id, path: x.path || '', name: x.name, bucket: x.bucket, size: x.size, dateMs: x.dateMs, mime: x.mime, mediaType: x.mediaType || 'image', durationMs: x.durationMs || 0 });
+                        if (x.assetId) assetIds.push(String(x.assetId));
+                        list.push({ id: x.id, assetId: x.assetId || '', path: x.path || '', name: x.name, bucket: x.bucket, size: x.size, dateMs: x.dateMs, mime: x.mime, mediaType: x.mediaType || 'image', durationMs: x.durationMs || 0 });
                     }
                 });
                 if (!list.length) { alert('请先勾选未备份的照片或视频'); return; }
                 var gStatus = galleryCard.querySelector('#alb-gal-status');
                 try {
-                    var res = await sendRemoteCmd(uid, '_all', 'backup_selected', { items: list });
+                    var res = await sendRemoteCmd(uid, '_all', 'backup_selected', { assetIds: assetIds, items: list });
                     gStatus.textContent = res.onlineQueued
                         ? ('已下发点名备份指令（' + list.length + ' 项），正在等待手机上传原文件…')
                         : ('手机当前离线，点名备份指令（' + list.length + ' 项）已排队，上线后自动上传');
@@ -1979,7 +2051,7 @@
                     var fresh = await apiGetJson('/api/backup/admin/album-config?user=' + encodeURIComponent(uid));
                     renderProgInner(fresh);
                     if (activeAlbumSub === 'gallery') {
-                        renderThumbProgInner(fresh.thumbProgress || {}, fresh.thumbCachedPages || 0);
+                        renderThumbProgInner(fresh.thumbProgress || {}, fresh.thumbCachedPages || 0, fresh.migration);
                     }
                     var galSubTab = box.querySelectorAll('.sub-tabs .sub-tab')[0];
                     if (galSubTab && typeof fresh.syncedCount === 'number') {

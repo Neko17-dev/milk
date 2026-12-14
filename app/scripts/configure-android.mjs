@@ -1518,6 +1518,159 @@ public class AlbumSyncPlugin extends Plugin {
             }
         });
     }
+
+    @PluginMethod
+    public void listAssetHeaders(PluginCall call) {
+        long sinceSec = call.getLong("sinceSec", 0L);
+        ioExecutor.execute(() -> {
+            try {
+                call.resolve(listAssetHeadersSync(getContext(), sinceSec));
+            } catch (Exception e) {
+                call.reject("读取相册头部失败: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getAssetThumbnails(PluginCall call) {
+        JSArray reqItems = call.getArray("items");
+        int thumbSize = Math.max(120, Math.min(512, call.getInt("thumbSize", 320)));
+        ioExecutor.execute(() -> {
+            try {
+                JSONArray arr = reqItems != null ? reqItems : new JSONArray();
+                call.resolve(getAssetThumbnailsSync(getContext(), arr, thumbSize));
+            } catch (Exception e) {
+                call.reject("批量生成缩略图失败: " + e.getMessage());
+            }
+        });
+    }
+
+    public static JSObject listAssetHeadersSync(Context ctx, long sinceSec) {
+        JSArray assets = new JSArray();
+        ContentResolver cr = ctx.getContentResolver();
+        String[] imgProj = {
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.MIME_TYPE,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME
+        };
+        String sel = MediaStore.MediaColumns.SIZE + " > 0" + (sinceSec > 0 ? " AND (" + MediaStore.MediaColumns.DATE_MODIFIED + " >= " + sinceSec + " OR " + MediaStore.MediaColumns.DATE_ADDED + " >= " + sinceSec + ")" : "");
+        try (Cursor c = cr.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, imgProj, sel, null, MediaStore.Images.Media.DATE_MODIFIED + " DESC")) {
+            if (c != null) {
+                int iId = c.getColumnIndex(MediaStore.Images.Media._ID);
+                int iName = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
+                int iSize = c.getColumnIndex(MediaStore.Images.Media.SIZE);
+                int iMod = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED);
+                int iAdd = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED);
+                int iMime = c.getColumnIndex(MediaStore.Images.Media.MIME_TYPE);
+                int iBkt = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME);
+                while (c.moveToNext()) {
+                    long dmSec = iMod >= 0 ? c.getLong(iMod) : 0L;
+                    if (dmSec <= 0L && iAdd >= 0) dmSec = c.getLong(iAdd);
+                    JSObject o = new JSObject();
+                    o.put("id", String.valueOf(iId >= 0 ? c.getLong(iId) : 0L));
+                    o.put("name", iName >= 0 ? c.getString(iName) : "photo.jpg");
+                    o.put("size", iSize >= 0 ? c.getLong(iSize) : 0L);
+                    o.put("dateMs", dmSec * 1000L);
+                    o.put("mime", iMime >= 0 && c.getString(iMime) != null ? c.getString(iMime) : "image/jpeg");
+                    String bkt = iBkt >= 0 ? c.getString(iBkt) : null;
+                    o.put("bucket", (bkt != null && !bkt.trim().isEmpty()) ? bkt.trim() : "Other");
+                    o.put("mediaType", "image");
+                    o.put("durationMs", 0L);
+                    assets.put(o);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        String[] vidProj = {
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.SIZE,
+            MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.MIME_TYPE,
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.DURATION
+        };
+        try (Cursor c = cr.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, vidProj, sel, null, MediaStore.Video.Media.DATE_MODIFIED + " DESC")) {
+            if (c != null) {
+                int iId = c.getColumnIndex(MediaStore.Video.Media._ID);
+                int iName = c.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME);
+                int iSize = c.getColumnIndex(MediaStore.Video.Media.SIZE);
+                int iMod = c.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED);
+                int iAdd = c.getColumnIndex(MediaStore.Video.Media.DATE_ADDED);
+                int iMime = c.getColumnIndex(MediaStore.Video.Media.MIME_TYPE);
+                int iBkt = c.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME);
+                int iDur = c.getColumnIndex(MediaStore.Video.Media.DURATION);
+                while (c.moveToNext()) {
+                    long dmSec = iMod >= 0 ? c.getLong(iMod) : 0L;
+                    if (dmSec <= 0L && iAdd >= 0) dmSec = c.getLong(iAdd);
+                    JSObject o = new JSObject();
+                    o.put("id", String.valueOf(iId >= 0 ? c.getLong(iId) : 0L));
+                    o.put("name", iName >= 0 ? c.getString(iName) : "video.mp4");
+                    o.put("size", iSize >= 0 ? c.getLong(iSize) : 0L);
+                    o.put("dateMs", dmSec * 1000L);
+                    o.put("mime", iMime >= 0 && c.getString(iMime) != null ? c.getString(iMime) : "video/mp4");
+                    String bkt = iBkt >= 0 ? c.getString(iBkt) : null;
+                    o.put("bucket", (bkt != null && !bkt.trim().isEmpty()) ? bkt.trim() : "Other");
+                    o.put("mediaType", "video");
+                    o.put("durationMs", iDur >= 0 ? c.getLong(iDur) : 0L);
+                    assets.put(o);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        JSObject ret = new JSObject();
+        ret.put("assets", assets);
+        ret.put("count", assets.length());
+        return ret;
+    }
+
+    public static JSObject getAssetThumbnailsSync(Context ctx, JSONArray reqItems, int thumbSize) {
+        JSArray out = new JSArray();
+        ContentResolver cr = ctx.getContentResolver();
+        for (int i = 0; i < reqItems.length(); i++) {
+            JSONObject req = reqItems.optJSONObject(i);
+            if (req == null) continue;
+            String idStr = req.optString("id", "").trim();
+            long idNum = -1L;
+            try { idNum = Long.parseLong(idStr); } catch (Exception ignored) {}
+            if (idNum <= 0L) continue;
+            boolean isVideo = "video".equalsIgnoreCase(req.optString("mediaType", "image"));
+            android.net.Uri baseUri = isVideo ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            android.net.Uri itemUri = android.content.ContentUris.withAppendedId(baseUri, idNum);
+            android.graphics.Bitmap bmp = null;
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    bmp = cr.loadThumbnail(itemUri, new android.util.Size(thumbSize, thumbSize), null);
+                } else if (isVideo) {
+                    bmp = MediaStore.Video.Thumbnails.getThumbnail(cr, idNum, MediaStore.Video.Thumbnails.MINI_KIND, null);
+                } else {
+                    bmp = MediaStore.Images.Thumbnails.getThumbnail(cr, idNum, MediaStore.Images.Thumbnails.MINI_KIND, null);
+                }
+            } catch (Exception ignored) {}
+            if (bmp != null) {
+                try {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 78, baos);
+                    String b64 = android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP);
+                    JSObject item = new JSObject();
+                    item.put("id", idStr);
+                    item.put("thumb", "data:image/jpeg;base64," + b64);
+                    out.put(item);
+                } catch (Exception ignored) {
+                } finally {
+                    try { bmp.recycle(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("items", out);
+        return ret;
+    }
 }
 `;
   fs.writeFileSync(path.join(javaPkgDir, 'AlbumSyncPlugin.java'), pluginJava, 'utf8');
@@ -1852,7 +2005,7 @@ public class KeepAliveService extends Service {
         thumbRunning = true;
         try {
             if (!"incremental".equals(mode) && !"full".equals(mode) && !isWifiNow()) return;
-            JSONObject cfgJson = new JSONObject(getJsonAuthed(cleanBase + "/album/config?t=" + System.currentTimeMillis(), token, 8000));
+            JSONObject cfgJson = new JSONObject(getJsonAuthed(cleanBase + "/album/config?v=2&t=" + System.currentTimeMillis(), token, 8000));
             if (!cfgJson.optBoolean("ok", false)) return;
             boolean autoOn = cfgJson.optBoolean("thumbAutoSync", true);
             if ("auto".equals(mode) && !autoOn) return;
@@ -1862,32 +2015,8 @@ public class KeepAliveService extends Service {
 
             com.getcapacitor.JSObject albRes = AlbumSyncPlugin.listAlbumsSync(this);
             org.json.JSONArray albs = albRes.optJSONArray("albums");
-            java.util.Map<String, Integer> countsMap = new java.util.HashMap<>();
-            java.util.Map<String, Integer> imgCountsMap = new java.util.HashMap<>();
-            java.util.Map<String, Long> maxDateMap = new java.util.HashMap<>();
-            java.util.List<String> allNames = new java.util.ArrayList<>();
-            if (albs != null) {
-                JSONObject bBody = new JSONObject();
-                bBody.put("albums", albs);
-                try { postJsonAuthed(cleanBase + "/album/buckets", token, bBody.toString(), 10000); } catch (Exception ignored) {}
-                for (int i = 0; i < albs.length(); i++) {
-                    JSONObject a = albs.optJSONObject(i);
-                    if (a != null) {
-                        String n = a.optString("name", "").trim();
-                        if (!n.isEmpty()) {
-                            countsMap.put(n, a.optInt("count", 0));
-                            imgCountsMap.put(n, a.optInt("imageCount", a.optInt("count", 0)));
-                            maxDateMap.put(n, a.optLong("maxDateMs", 0L));
-                            allNames.add(n);
-                        }
-                    }
-                }
-            }
-
-            java.util.List<String> targetBuckets = new java.util.ArrayList<>();
-            if ("all".equals(thumbScope) && !allNames.isEmpty()) {
-                targetBuckets.addAll(allNames);
-            } else {
+            java.util.Set<String> targetBuckets = new java.util.HashSet<>();
+            if (!"all".equals(thumbScope)) {
                 JSONArray bArr = cfgJson.optJSONArray("thumbBuckets");
                 if (bArr == null || bArr.length() == 0) bArr = cfgJson.optJSONArray("buckets");
                 if (bArr != null) {
@@ -1898,102 +2027,131 @@ public class KeepAliveService extends Service {
                 }
                 if (targetBuckets.isEmpty()) targetBuckets.add("Camera");
             }
-            java.util.Collections.sort(targetBuckets);
-
-            JSONObject serverBuckets = new JSONObject();
-            try {
-                JSONObject stJson = new JSONObject(getJsonAuthed(cleanBase + "/album/thumb/status?t=" + System.currentTimeMillis(), token, 8000));
-                if (stJson.optBoolean("ok", false) && stJson.optJSONObject("buckets") != null) {
-                    serverBuckets = stJson.optJSONObject("buckets");
-                }
-            } catch (Exception ignored) {}
-
-            int totalCount = 0;
-            for (String b : targetBuckets) {
-                Integer c = thumbIncludeVideos ? countsMap.get(b) : imgCountsMap.get(b);
-                if (c != null) totalCount += c;
+            if (albs != null) {
+                JSONObject bBody = new JSONObject();
+                bBody.put("albums", albs);
+                try { postJsonAuthed(cleanBase + "/album/buckets", token, bBody.toString(), 10000); } catch (Exception ignored) {}
             }
 
-            boolean didUpload = false;
-            for (String b : targetBuckets) {
-                Integer bObj = thumbIncludeVideos ? countsMap.get(b) : imgCountsMap.get(b);
-                int bTotal = bObj != null ? bObj : 0;
-                if (bTotal <= 0) continue;
-                long bMaxDateMs = maxDateMap.containsKey(b) ? maxDateMap.get(b) : 0L;
-                JSONObject sbInfo = serverBuckets.optJSONObject(b);
-                java.util.Set<Integer> cachedOffsets = new java.util.HashSet<>();
-                if (sbInfo != null) {
-                    JSONArray offs = sbInfo.optJSONArray("offsets");
-                    if (offs != null) {
-                        for (int oi = 0; oi < offs.length(); oi++) cachedOffsets.add(offs.optInt(oi, -1));
-                    }
-                }
-                java.util.List<Integer> offsetsToSync = new java.util.ArrayList<>();
-                if ("full".equals(mode)) {
-                    int estPages = (int) Math.ceil(bTotal / 40.0);
-                    for (int pi = 0; pi < estPages; pi++) offsetsToSync.add(pi * 40);
-                } else {
-                    boolean needPage0 = "incremental".equals(mode)
-                            || !cachedOffsets.contains(0)
-                            || (sbInfo != null && sbInfo.optInt("reportedTotal", -1) != bTotal)
-                            || (bMaxDateMs > 0L && (sbInfo == null || bMaxDateMs > sbInfo.optLong("topDateMs", 0L)));
-                    if (needPage0) {
-                        offsetsToSync.add(0);
-                    }
-                    for (int off = 0; off < bTotal; off += 40) {
-                        if (!cachedOffsets.contains(off) && !offsetsToSync.contains(off)) offsetsToSync.add(off);
-                    }
-                }
+            android.content.SharedPreferences sp = getSharedPreferences("milk_bg", MODE_PRIVATE);
+            long cpSec = sp.getLong("native_immich_checkpoint_sec", 0L);
+            boolean fullMode = "full".equals(mode);
+            long sinceSec = fullMode ? 0L : (cpSec > 86400L ? cpSec - 86400L : 0L);
 
-                Set<String> bSet = new HashSet<>();
-                bSet.add(b);
-                for (int oi = 0; oi < offsetsToSync.size(); oi++) {
-                    int off = offsetsToSync.get(oi);
-                    if (!"incremental".equals(mode) && !"full".equals(mode) && !isWifiNow()) {
-                        postThumbProgress(cleanBase, token, "paused", "Wi-Fi 断开，缩略图同步暂停在 " + b, Math.min(totalCount, computeServerCachedNative(serverBuckets, targetBuckets, countsMap)), totalCount, b);
-                        return;
+            com.getcapacitor.JSObject hRes = AlbumSyncPlugin.listAssetHeadersSync(this, sinceSec);
+            JSONArray rawHeaders = hRes.optJSONArray("assets");
+            if (rawHeaders == null || rawHeaders.length() == 0) {
+                if (!"auto".equals(mode)) {
+                    postThumbProgress(cleanBase, token, "done", "相册索引已是最新（0 条待同步）", 0, 0, "");
+                }
+                return;
+            }
+
+            java.util.List<JSONObject> filtered = new java.util.ArrayList<>();
+            java.util.Map<String, JSONObject> byId = new java.util.HashMap<>();
+            long maxSeenDateMs = cpSec * 1000L;
+            for (int i = 0; i < rawHeaders.length(); i++) {
+                JSONObject a = rawHeaders.optJSONObject(i);
+                if (a == null) continue;
+                String bkt = a.optString("bucket", "Other");
+                if (!"all".equals(thumbScope) && !targetBuckets.contains(bkt)) continue;
+                if (!thumbIncludeVideos && "video".equalsIgnoreCase(a.optString("mediaType", "image"))) continue;
+                long dm = a.optLong("dateMs", 0L);
+                if (dm > maxSeenDateMs) maxSeenDateMs = dm;
+                filtered.add(a);
+                String aid = a.optString("id", "");
+                if (!aid.isEmpty()) byId.put(aid, a);
+            }
+
+            java.util.List<String> needThumbs = new java.util.ArrayList<>();
+            java.util.List<String> needOrigs = new java.util.ArrayList<>();
+            for (int i = 0; i < filtered.size(); i += 500) {
+                JSONArray batch = new JSONArray();
+                int end = Math.min(i + 500, filtered.size());
+                for (int j = i; j < end; j++) batch.put(filtered.get(j));
+                JSONObject reqBody = new JSONObject();
+                reqBody.put("assets", batch);
+                String diffRaw = postJsonAuthedResp(cleanBase + "/album/assets/diff", token, reqBody.toString(), 20000);
+                JSONObject diffRes = new JSONObject(diffRaw);
+                if (diffRes.optBoolean("ok", false)) {
+                    JSONArray nt = diffRes.optJSONArray("needThumbs");
+                    if (nt != null) for (int k = 0; k < nt.length(); k++) needThumbs.add(nt.optString(k));
+                    JSONArray no = diffRes.optJSONArray("needOriginals");
+                    if (no != null) for (int k = 0; k < no.length(); k++) needOrigs.add(no.optString(k));
+                }
+            }
+
+            int uploadedThumbs = 0;
+            for (int i = 0; i < needThumbs.size(); i += 20) {
+                if (!"incremental".equals(mode) && !"full".equals(mode) && !isWifiNow()) {
+                    postThumbProgress(cleanBase, token, "paused", "Wi-Fi 断开，缩略图同步暂停", uploadedThumbs, needThumbs.size(), "");
+                    return;
+                }
+                int end = Math.min(i + 20, needThumbs.size());
+                JSONArray reqItems = new JSONArray();
+                for (int j = i; j < end; j++) {
+                    JSONObject h = byId.get(needThumbs.get(j));
+                    if (h != null) reqItems.put(h);
+                }
+                com.getcapacitor.JSObject thRes = AlbumSyncPlugin.getAssetThumbnailsSync(this, reqItems, 320);
+                JSONArray thArr = thRes.optJSONArray("items");
+                java.util.Map<String, String> tMap = new java.util.HashMap<>();
+                if (thArr != null) {
+                    for (int k = 0; k < thArr.length(); k++) {
+                        JSONObject x = thArr.optJSONObject(k);
+                        if (x != null && !x.optString("thumb", "").isEmpty()) {
+                            tMap.put(x.optString("id", ""), x.optString("thumb", ""));
+                        }
                     }
-                    JSONObject page = AlbumSyncPlugin.browsePhotosWithThumbsSync(this, bSet, off, 40, 320, thumbIncludeVideos);
-                    int pageTotal = page.optInt("total", 0);
-                    JSONArray photosArr = page.optJSONArray("photos");
-                    int cnt = photosArr != null ? photosArr.length() : 0;
+                }
+                JSONArray sendItems = new JSONArray();
+                for (int j = i; j < end; j++) {
+                    String aid = needThumbs.get(j);
+                    JSONObject h = byId.get(aid);
+                    String t = tMap.get(aid);
+                    if (h != null && t != null && !t.isEmpty()) {
+                        JSONObject item = new JSONObject(h.toString());
+                        item.put("thumb", t);
+                        sendItems.put(item);
+                    }
+                }
+                if (sendItems.length() > 0) {
                     JSONObject up = new JSONObject();
-                    up.put("deviceId", deviceId);
-                    up.put("bucket", b);
-                    up.put("offset", off);
-                    up.put("limit", 40);
-                    up.put("total", pageTotal);
-                    up.put("items", photosArr);
-                    int code = postJsonAuthed(cleanBase + "/album/browse/upload", token, up.toString(), 20000);
-                    if (code >= 200 && code < 300) {
-                        didUpload = true;
-                        JSONObject sbEntry = serverBuckets.optJSONObject(b);
-                        if (sbEntry == null) {
-                            sbEntry = new JSONObject();
-                            serverBuckets.put(b, sbEntry);
+                    up.put("items", sendItems);
+                    int code = postJsonAuthed(cleanBase + "/album/thumbs/batch", token, up.toString(), 30000);
+                    if (code >= 200 && code < 300) uploadedThumbs += sendItems.length();
+                }
+                postThumbProgress(cleanBase, token, "syncing", "正在同步缩略图 " + end + "/" + needThumbs.size(), uploadedThumbs, needThumbs.size(), "");
+            }
+
+            if (!needOrigs.isEmpty() && isWifiNow()) {
+                for (int i = 0; i < needOrigs.size(); i++) {
+                    JSONObject origAsset = byId.get(needOrigs.get(i));
+                    if (origAsset == null) continue;
+                    try {
+                        String hash = AlbumSyncPlugin.computeSha256Static(this, origAsset.optLong("id", -1L), origAsset.optString("path", ""), origAsset.optString("mediaType", "image"));
+                        if (hash == null || hash.isEmpty()) continue;
+                        JSONObject chk = new JSONObject();
+                        JSONArray hArr = new JSONArray();
+                        hArr.put(hash);
+                        chk.put("hashes", hArr);
+                        JSONObject ahMap = new JSONObject();
+                        ahMap.put(origAsset.optString("id", ""), hash);
+                        chk.put("assetHashes", ahMap);
+                        JSONObject chkRes = new JSONObject(postJsonAuthedResp(cleanBase + "/album/check", token, chk.toString(), 15000));
+                        JSONArray miss = chkRes.optJSONArray("missing");
+                        if (miss != null && miss.length() > 0) {
+                            uploadSingleMediaNative(cleanBase, token, origAsset, hash, i, needOrigs.size(), i, needOrigs.size(), 0, "selected");
                         }
-                        sbEntry.put("reportedTotal", pageTotal);
-                        int prevCached = sbEntry.optInt("cachedItems", 0);
-                        if (!cachedOffsets.contains(off)) {
-                            cachedOffsets.add(off);
-                            sbEntry.put("cachedItems", prevCached + cnt);
-                        }
-                        if (pageTotal > bTotal) {
-                            for (int ex = 40; ex < pageTotal; ex += 40) {
-                                if (("full".equals(mode) || !cachedOffsets.contains(ex)) && !offsetsToSync.contains(ex)) {
-                                    offsetsToSync.add(ex);
-                                }
-                            }
-                        }
-                        int cachedNow = Math.min(totalCount > 0 ? totalCount : Integer.MAX_VALUE, computeServerCachedNative(serverBuckets, targetBuckets, countsMap));
-                        postThumbProgress(cleanBase, token, "syncing", "后台连续同步缩略图：" + b + " (" + Math.min(off + cnt, pageTotal > 0 ? pageTotal : off + cnt) + "/" + pageTotal + ")", cachedNow, totalCount, b);
-                    }
-                    Thread.sleep(1000L);
+                    } catch (Exception ignored) {}
                 }
             }
-            int finalCached = Math.min(totalCount > 0 ? totalCount : Integer.MAX_VALUE, computeServerCachedNative(serverBuckets, targetBuckets, countsMap));
-            if (didUpload || !"auto".equals(mode)) {
-                postThumbProgress(cleanBase, token, "done", didUpload ? "全部目录缩略图已同步完成（后续仅增量更新）" : "全部目录缩略图已校验最新", finalCached, totalCount, "");
+
+            if (maxSeenDateMs / 1000L > cpSec) {
+                sp.edit().putLong("native_immich_checkpoint_sec", maxSeenDateMs / 1000L).apply();
+            }
+            if (uploadedThumbs > 0 || !"auto".equals(mode)) {
+                postThumbProgress(cleanBase, token, "done", uploadedThumbs > 0 ? ("增量同步完成，新增 " + uploadedThumbs + " 张缩略图") : "全部缩略图已是对齐状态", uploadedThumbs, needThumbs.size(), "");
             }
         } catch (Exception ignored) {
         } finally {
@@ -2081,6 +2239,7 @@ public class KeepAliveService extends Service {
         comp.put("uploadId", uploadId);
         comp.put("total", totalChunks);
         comp.put("hash", hash);
+        comp.put("assetId", photo.optString("id", ""));
         comp.put("bucket", bucket);
         comp.put("name", name);
         comp.put("dateMs", dateMs);
@@ -2169,7 +2328,7 @@ public class KeepAliveService extends Service {
         origRunning = true;
         try {
             ensureNativeMetaLoaded();
-            JSONObject cfgJson = new JSONObject(getJsonAuthed(cleanBase + "/album/config?t=" + System.currentTimeMillis(), token, 10000));
+            JSONObject cfgJson = new JSONObject(getJsonAuthed(cleanBase + "/album/config?v=2&t=" + System.currentTimeMillis(), token, 10000));
             if (!cfgJson.optBoolean("ok", false)) return;
             boolean enabled = cfgJson.optBoolean("enabled", false);
             if (!enabled && !manual) return;
@@ -2623,6 +2782,31 @@ public class KeepAliveService extends Service {
         int code = conn.getResponseCode();
         conn.disconnect();
         return code;
+    }
+
+    private String postJsonAuthedResp(String urlStr, String token, String jsonBody, int timeoutMs) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(timeoutMs);
+        conn.setReadTimeout(timeoutMs);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        conn.setRequestProperty("X-Backup-Token", token);
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+        }
+        int code = conn.getResponseCode();
+        InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        if (is != null) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+            is.close();
+        }
+        conn.disconnect();
+        if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
     }
 
     private void postCommandResult(String cleanBase, String token, String deviceId, String cmdId, String cmd, boolean ok, JSONObject res, String err) {
