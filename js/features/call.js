@@ -560,15 +560,18 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
     }
 
     function writeCallCheckpoint(extra) {
-        if (!S.active || !S.startTime || !S.callId) return;
+        if (!S.active || !S.callId) return;
         try {
             const now = Date.now();
             const sid = (typeof SESSION_ID !== 'undefined' && SESSION_ID) ? SESSION_ID : null;
+            const connected = Boolean(S.startTime);
             const payload = Object.assign({
                 callId: S.callId,
                 sessionId: sid,
-                startTime: S.startTime,
-                elapsed: Math.max(0, now - S.startTime),
+                connected: connected,
+                startTime: S.startTime || null,
+                dialTime: S.dialTime || now,
+                elapsed: connected ? Math.max(0, now - S.startTime) : 0,
                 lastActiveTs: now
             }, extra || {});
             localStorage.setItem(KEY_ACTIVE_CALL, JSON.stringify(payload));
@@ -605,9 +608,14 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
 
     function startCall(isPartner) {
         if (!S.enabled) return;
-        S.active = true; S.callId = null; S.startTime = null; S.elapsed = 0;
+        S.active = true;
+        S.callId = 'call_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        S.dialTime = Date.now();
+        S.startTime = null;
+        S.elapsed = 0;
         clearInterval(S.checkpointTimer); S.checkpointTimer = null;
         S.minimized = false; S.isPartnerCall = !!isPartner; S.immersive = false;
+        writeCallCheckpoint();
         document.getElementById('call-window')?.classList.remove('immersive');
 
         ['call-inc-avatar','call-conn-avatar','call-win-avatar','call-mini-av'].forEach(fillAv);
@@ -629,7 +637,8 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
             const rejectDelay = 4000 + Math.random() * 8000;
             S.connectingTimer = setTimeout(() => {
                 if (!S.active) return;
-                S.active = false;
+                S.active = false; S.callId = null; S.dialTime = null;
+                clearCallCheckpoint();
                 cancelAnimationFrame(S.timerRAF);
                 const winEl = document.getElementById('call-window');
                 if (winEl) { winEl.classList.remove('visible'); winEl.classList.remove('immersive'); }
@@ -651,7 +660,7 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
         } else {
             S.connectingTimer = setTimeout(() => {
                 if (!S.active) return;
-                S.callId = 'call_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                if (!S.callId) S.callId = 'call_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
                 S.startTime = Date.now();
                 writeCallCheckpoint();
                 clearInterval(S.checkpointTimer);
@@ -669,7 +678,7 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
         const wasConnected = Boolean(S.startTime);
         const dur = wasConnected ? Math.max(1000, Date.now() - S.startTime) : 0;
         const endedCallId = S.callId;
-        S.active = false; S.startTime = null; S.elapsed = 0; S.callId = null;
+        S.active = false; S.startTime = null; S.dialTime = null; S.elapsed = 0; S.callId = null;
         cancelAnimationFrame(S.timerRAF);
         clearTimeout(S.connectingTimer); clearTimeout(S.incomingTimer);
         clearInterval(S.checkpointTimer); S.checkpointTimer = null;
@@ -691,6 +700,8 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
         localStorage.setItem(KEY_SIZE, JSON.stringify(S.size));
         if (wasConnected) {
             recordConnectedCallEnd(dur, mode, endedCallId);
+        } else if (mode === 'interrupted') {
+            sendCallEvent('fa-video-slash', '视频通话中断', null, { callStatus: 'interrupted', callId: endedCallId });
         }
         syncNativeCallOverlay(false);
         const silent = Boolean(opts && opts.silent);
@@ -702,6 +713,9 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
                 } else {
                     showNotification(`通话结束 · ${fmt(dur)}`, 'info', 3000);
                 }
+            } else if (mode === 'interrupted') {
+                const prefix = (opts && opts.toastPrefix) ? opts.toastPrefix : '视频通话中断';
+                showNotification(prefix, 'warning', 3000);
             } else if (mode === 'normal') {
                 showNotification('通话已挂断', 'info', 2000);
             }
@@ -820,7 +834,7 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
 
     function handleUnloadInterrupt() {
         if (!S.active) return;
-        if (S.startTime && S.callId) {
+        if (S.callId) {
             writeCallCheckpoint({ interruptedAt: Date.now() });
         } else {
             clearCallCheckpoint();
@@ -839,12 +853,15 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
         syncNativeCallOverlay(false);
         let cp = null;
         try { cp = JSON.parse(raw); } catch (_) { return false; }
-        if (!cp || !cp.callId || !cp.startTime) return false;
+        if (!cp || !cp.callId || (!cp.startTime && !cp.dialTime)) return false;
 
         const endTs = Number(cp.interruptedAt || cp.lastActiveTs || Date.now());
-        const rawDur = Number(cp.elapsed) > 0 ? Number(cp.elapsed) : Math.max(1000, endTs - Number(cp.startTime));
-        const dur = Math.max(1000, rawDur);
-        const detail = fmt(dur);
+        const wasConnected = Boolean(cp.connected || cp.startTime);
+        let detail = null;
+        if (wasConnected) {
+            const rawDur = Number(cp.elapsed) > 0 ? Number(cp.elapsed) : Math.max(1000, endTs - Number(cp.startTime));
+            detail = fmt(Math.max(1000, rawDur));
+        }
         const curSid = (typeof SESSION_ID !== 'undefined' && SESSION_ID) ? SESSION_ID : null;
         const targetSid = cp.sessionId || curSid;
 
@@ -858,6 +875,9 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
                     callId: cp.callId,
                     timestamp: new Date(endTs)
                 });
+                if (typeof _backupCriticalData === 'function') {
+                    try { _backupCriticalData(); } catch (_) {}
+                }
                 if (typeof saveData === 'function') {
                     try { await saveData(); } catch (_) {}
                 }
@@ -879,7 +899,7 @@ html:not([data-theme="dark"])[data-color-theme="black-white"] .message-sent{
                     arr.push({
                         id: Date.now() + Math.random(),
                         sender: 'system',
-                        text: '视频通话中断 · ' + detail,
+                        text: '视频通话中断' + (detail ? ' · ' + detail : ''),
                         timestamp: new Date(endTs),
                         status: 'received',
                         type: 'call-event',
