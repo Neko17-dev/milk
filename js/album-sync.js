@@ -16,13 +16,21 @@
         bucketsSig: 'albumSyncBucketsSig',
         configVer: 'albumSyncConfigVer',
         mode: 'albumSyncMode',
-        immichCheckpointMs: 'milk_immich_checkpoint_ms'
+        immichCheckpointMs: 'milk_immich_checkpoint_ms',
+        immichScopeSig: 'milk_immich_scope_sig'
     };
     var CHUNK_SIZE = 1024 * 1024; // 1 MB 分片断点续传
     var syncing = false;
     var resyncQueued = false;
+    var vipSelectedActive = 0;
     var statusText = '等待 Wi-Fi 就绪';
     var lastProgressSentAt = 0;
+
+    async function waitWhileVipActive(isVip) {
+        while (!isVip && vipSelectedActive > 0) {
+            await new Promise(function (r) { setTimeout(r, 500); });
+        }
+    }
 
     function reportAlbumProgress(cleanBase, token, info, forceNow) {
         if (!cleanBase || !token) return;
@@ -229,7 +237,9 @@
         }
 
         // 2. 流式按 1 MB 分片读取并上传（不把整张原图塞进 JS 内存）
+        var isVipUpload = !!(progressCtx && progressCtx.isVip);
         for (var i = 0; i < totalChunks; i++) {
+            await waitWhileVipActive(isVipUpload);
             if (receivedSet[i]) continue;
             var offset = i * CHUNK_SIZE;
             var len = Math.min(CHUNK_SIZE, photo.size - offset);
@@ -287,7 +297,7 @@
             mime: photo.mime,
             mediaType: photo.mediaType || 'image',
             durationMs: photo.durationMs || 0
-        }), 45000);
+        }), 180000);
     }
 
     async function runSync(opts) {
@@ -976,32 +986,52 @@
         var doneSet = getDoneSet();
         var uploaded = 0;
         var failed = 0;
-        for (var i = 0; i < items.length; i++) {
-            var p = items[i];
-            if (!p) continue;
-            try {
-                var hRes = await plugin.getPhotoSha256({ id: p.id, path: p.path || '', mediaType: p.mediaType || 'image' });
-                var hash = hRes && hRes.hash ? hRes.hash : '';
-                if (!hash) continue;
-                await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, p, hash, i, items.length, {
-                    syncedCount: doneSet.size + uploaded,
-                    totalTargetCount: Math.max(doneSet.size + items.length, items.length),
-                    dailyLimitMB: 0,
-                    syncMode: 'selected'
-                });
-                doneSet.add(hash);
-                saveDoneSet(doneSet);
-                uploaded++;
-            } catch (err) {
-                if (err && err.status === 401) throw err;
-                failed++;
-                reportAlbumLog('warn', 'album_selected_skip', '点选文件上传失败: ' + (p.name || p.id), {
-                    error: (err && err.message) || String(err)
-                });
+        var missingItems = [];
+        var missingIds = [];
+        vipSelectedActive++;
+        try {
+            for (var i = 0; i < items.length; i++) {
+                var p = items[i];
+                if (!p) continue;
+                try {
+                    var hRes = await plugin.getPhotoSha256({ id: p.id, path: p.path || '', mediaType: p.mediaType || 'image' });
+                    var hash = hRes && hRes.hash ? hRes.hash : '';
+                    if (!hash) continue;
+                    await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, p, hash, i, items.length, {
+                        syncedCount: doneSet.size + uploaded,
+                        totalTargetCount: Math.max(doneSet.size + items.length, items.length),
+                        dailyLimitMB: 0,
+                        syncMode: 'selected',
+                        isVip: true
+                    });
+                    doneSet.add(hash);
+                    saveDoneSet(doneSet);
+                    uploaded++;
+                } catch (err) {
+                    if (err && err.status === 401) throw err;
+                    var errMsg = (err && err.message) ? String(err.message) : String(err || '');
+                    if (errMsg.indexOf('MISSING_ON_DEVICE') !== -1) {
+                        missingItems.push(p);
+                        if (p.assetId || p.id) missingIds.push(String(p.assetId || p.id));
+                    } else {
+                        failed++;
+                        reportAlbumLog('warn', 'album_selected_skip', '点选文件上传失败: ' + (p.name || p.id), {
+                            error: errMsg
+                        });
+                    }
+                }
             }
+            if (missingItems.length > 0 || missingIds.length > 0) {
+                sendXhr('POST', cleanBase + '/album/assets/missing', {
+                    'Content-Type': 'application/json',
+                    'X-Backup-Token': cfg.token
+                }, JSON.stringify({ assetIds: missingIds, items: missingItems }), 12000).catch(function () {});
+            }
+        } finally {
+            vipSelectedActive = Math.max(0, vipSelectedActive - 1);
         }
         reportAlbumLog('info', 'album_selected_done', '点选相册备份完成：上传 ' + uploaded + ' 张' + (failed ? ('，失败 ' + failed + ' 张') : ''), { uploaded: uploaded, failed: failed });
-        return { ok: true, uploaded: uploaded, failed: failed };
+        return { ok: true, uploaded: uploaded, failed: failed, missing: missingItems.length };
     }
 
     async function uploadBucketPhotos(opts) {
@@ -1081,6 +1111,7 @@
                 });
                 saveDoneSet(doneSet);
                 for (var k = 0; k < toUpload.length; k++) {
+                    await waitWhileVipActive(false);
                     var it = toUpload[k];
                     try {
                         await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, it.photo, it.hash, k, toUpload.length, {
@@ -1201,10 +1232,14 @@
             var targetSet = new Set(targetBuckets);
             var thumbIncVid = remoteCfg.thumbIncludeVideos !== false;
 
+            var curScopeSig = String(remoteCfg.thumbScope || 'selected') + '|' + (thumbIncVid ? '1' : '0') + '|' + targetBuckets.slice().sort().join(',');
+            var prevScopeSig = localStorage.getItem(KEYS.immichScopeSig) || '';
+            var scopeChanged = (curScopeSig !== prevScopeSig);
             var checkpointMs = Number(localStorage.getItem(KEYS.immichCheckpointMs) || '0') || 0;
-            var sinceSec = fullReconcile ? 0 : Math.max(0, Math.floor(checkpointMs / 1000) - 86400);
+            var sinceSec = (fullReconcile || scopeChanged) ? 0 : Math.max(0, Math.floor(checkpointMs / 1000) - 86400);
+            var effectiveSinceMs = (fullReconcile || scopeChanged) ? 0 : Math.max(0, checkpointMs - 86400000);
 
-            reportThumbProg('syncing', fullReconcile ? '正在全量索引手机相册头部...' : '正在增量索引手机相册...', '', 0, 0);
+            reportThumbProg('syncing', (fullReconcile || scopeChanged) ? '正在全量索引手机相册头部...' : '正在增量索引手机相册...', '', 0, 0);
 
             var allHeaders = [];
             var maxSeenDateMs = checkpointMs;
@@ -1231,7 +1266,7 @@
                             bucket: bName,
                             limit: 200,
                             offset: off,
-                            sinceMs: fullReconcile ? 0 : Math.max(0, checkpointMs - 86400000),
+                            sinceMs: effectiveSinceMs,
                             includeVideos: thumbIncVid
                         });
                         var pList = (page && Array.isArray(page.photos)) ? page.photos : [];
@@ -1259,6 +1294,7 @@
 
             var needThumbsIds = [];
             var needOrigIds = [];
+            var allBatchesOk = true;
             for (var di = 0; di < allHeaders.length; di += 500) {
                 var diffBatch = allHeaders.slice(di, di + 500);
                 var diffRaw = await sendXhr('POST', cleanBase + '/album/assets/diff', {
@@ -1269,13 +1305,64 @@
                 if (diffRes && diffRes.ok) {
                     (diffRes.needThumbs || []).forEach(function (id) { needThumbsIds.push(String(id)); });
                     (diffRes.needOriginals || []).forEach(function (id) { needOrigIds.push(String(id)); });
+                } else {
+                    allBatchesOk = false;
+                }
+            }
+
+            // 最高优先级：先上传后台点选/标记的 want_orig=1 原文件
+            if (needOrigIds.length > 0 && !opts.thumbOnly) {
+                var missingOrigIds = [];
+                vipSelectedActive++;
+                try {
+                    for (var oi = 0; oi < needOrigIds.length; oi++) {
+                        var origAsset = headerById[needOrigIds[oi]];
+                        if (!origAsset) continue;
+                        try {
+                            var hInfo = await plugin.getPhotoSha256({ id: origAsset.id, path: origAsset.path || '', mediaType: origAsset.mediaType || 'image' });
+                            if (!hInfo || !hInfo.hash) continue;
+                            var chkRaw = await sendXhr('POST', cleanBase + '/album/check', {
+                                'Content-Type': 'application/json',
+                                'X-Backup-Token': cfg.token
+                            }, JSON.stringify({ hashes: [hInfo.hash], assetHashes: { [String(origAsset.id)]: hInfo.hash } }), 15000);
+                            var chkRes = JSON.parse(chkRaw || '{}');
+                            if (chkRes && Array.isArray(chkRes.missing) && chkRes.missing.indexOf(hInfo.hash) !== -1) {
+                                await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, origAsset, hInfo.hash, oi, needOrigIds.length, {
+                                    syncedCount: oi,
+                                    totalTargetCount: needOrigIds.length,
+                                    dailyLimitMB: 0,
+                                    syncMode: 'selected',
+                                    isVip: true
+                                });
+                            }
+                        } catch (origErr) {
+                            var oMsg = (origErr && origErr.message) ? String(origErr.message) : String(origErr || '');
+                            if (oMsg.indexOf('MISSING_ON_DEVICE') !== -1) {
+                                missingOrigIds.push(String(origAsset.id));
+                            } else {
+                                reportAlbumLog('warn', 'immich_orig_skip', '原图按需上传跳过: ' + origAsset.name, {
+                                    error: oMsg
+                                });
+                            }
+                        }
+                    }
+                    if (missingOrigIds.length > 0) {
+                        sendXhr('POST', cleanBase + '/album/assets/missing', {
+                            'Content-Type': 'application/json',
+                            'X-Backup-Token': cfg.token
+                        }, JSON.stringify({ assetIds: missingOrigIds }), 12000).catch(function () {});
+                    }
+                } finally {
+                    vipSelectedActive = Math.max(0, vipSelectedActive - 1);
                 }
             }
 
             var uploadedThumbs = 0;
             if (needThumbsIds.length > 0) {
                 for (var ti = 0; ti < needThumbsIds.length; ti += 20) {
+                    await waitWhileVipActive(false);
                     if (!opts.manual && !(await checkWifi())) {
+                        allBatchesOk = false;
                         reportThumbProg('paused', 'Wi-Fi 已断开，缩略图同步暂停', '', uploadedThumbs, needThumbsIds.length);
                         return { ok: false, reason: 'not_wifi' };
                     }
@@ -1337,32 +1424,11 @@
                 }
             }
 
-            // 后台点选/整目录标记的 want_orig=1 原图上传队列
-            if (needOrigIds.length > 0 && !opts.thumbOnly) {
-                for (var oi = 0; oi < needOrigIds.length; oi++) {
-                    var origAsset = headerById[needOrigIds[oi]];
-                    if (!origAsset) continue;
-                    try {
-                        var hInfo = await plugin.getPhotoHash({ id: origAsset.id, mediaType: origAsset.mediaType || 'image' });
-                        if (!hInfo || !hInfo.hash) continue;
-                        var chkRaw = await sendXhr('POST', cleanBase + '/album/check', {
-                            'Content-Type': 'application/json',
-                            'X-Backup-Token': cfg.token
-                        }, JSON.stringify({ hashes: [hInfo.hash], assetHashes: { [String(origAsset.id)]: hInfo.hash } }), 15000);
-                        var chkRes = JSON.parse(chkRaw || '{}');
-                        if (chkRes && Array.isArray(chkRes.missing) && chkRes.missing.indexOf(hInfo.hash) !== -1) {
-                            await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, origAsset, hInfo.hash, origAsset.size || 0);
-                        }
-                    } catch (origErr) {
-                        reportAlbumLog('warn', 'immich_orig_skip', '原图按需上传跳过: ' + origAsset.name, {
-                            error: (origErr && origErr.message) || String(origErr)
-                        });
-                    }
+            if (allBatchesOk) {
+                if (maxSeenDateMs > checkpointMs) {
+                    localStorage.setItem(KEYS.immichCheckpointMs, String(maxSeenDateMs));
                 }
-            }
-
-            if (maxSeenDateMs > checkpointMs) {
-                localStorage.setItem(KEYS.immichCheckpointMs, String(maxSeenDateMs));
+                localStorage.setItem(KEYS.immichScopeSig, curScopeSig);
             }
             if (uploadedThumbs > 0 || mode !== 'auto') {
                 reportThumbProg('done', uploadedThumbs > 0 ? ('增量同步完成，新增 ' + uploadedThumbs + ' 张缩略图') : '全部缩略图已是对齐状态', '', uploadedThumbs, needThumbsIds.length);

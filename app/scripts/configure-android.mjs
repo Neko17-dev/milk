@@ -156,6 +156,7 @@ import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -186,10 +187,13 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.zip.ZipEntry;
@@ -1310,9 +1314,28 @@ public class AlbumSyncPlugin extends Plugin {
         return openPhotoStreamStatic(ctx, id, filePath, "image");
     }
 
+    public static boolean isAssetMissingOnDevice(Context ctx, long id, String filePath, String mediaType) {
+        if (filePath != null && !filePath.isEmpty()) {
+            File f = new File(filePath);
+            if (id <= 0L) return !f.isFile();
+            if (f.isFile()) return false;
+        }
+        if (id <= 0L) return true;
+        Uri baseUri = "video".equalsIgnoreCase(mediaType)
+                ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        Uri uri = ContentUris.withAppendedId(baseUri, id);
+        try (Cursor c = ctx.getContentResolver().query(uri, new String[]{MediaStore.MediaColumns._ID}, null, null, null)) {
+            return c == null || !c.moveToFirst();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public static InputStream openPhotoStreamStatic(Context ctx, long id, String filePath, String mediaType) throws Exception {
         if (filePath != null && !filePath.isEmpty()) {
-            return new FileInputStream(new File(filePath));
+            File f = new File(filePath);
+            if (f.isFile()) return new FileInputStream(f);
         }
         Uri baseUri = "video".equalsIgnoreCase(mediaType)
                 ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
@@ -1321,9 +1344,79 @@ public class AlbumSyncPlugin extends Plugin {
         return ctx.getContentResolver().openInputStream(uri);
     }
 
+    public static int readPhotoChunkStatic(Context ctx, long id, String filePath, String mediaType, long offset, byte[] buf, int length) throws Exception {
+        if (filePath != null && !filePath.isEmpty()) {
+            File f = new File(filePath);
+            if (f.isFile()) {
+                try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+                    if (offset >= raf.length()) return 0;
+                    raf.seek(offset);
+                    int totalRead = 0;
+                    while (totalRead < length) {
+                        int r = raf.read(buf, totalRead, length - totalRead);
+                        if (r <= 0) break;
+                        totalRead += r;
+                    }
+                    return totalRead;
+                }
+            }
+        }
+        if (id > 0L) {
+            Uri baseUri = "video".equalsIgnoreCase(mediaType)
+                    ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            Uri uri = ContentUris.withAppendedId(baseUri, id);
+            try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(uri, "r")) {
+                if (pfd != null) {
+                    try (FileInputStream fis = new FileInputStream(pfd.getFileDescriptor())) {
+                        FileChannel ch = fis.getChannel();
+                        ch.position(offset);
+                        int totalRead = 0;
+                        while (totalRead < length) {
+                            int r = fis.read(buf, totalRead, length - totalRead);
+                            if (r <= 0) break;
+                            totalRead += r;
+                        }
+                        return totalRead;
+                    }
+                }
+            } catch (FileNotFoundException fnf) {
+                throw new FileNotFoundException("MISSING_ON_DEVICE: 文件已在手机端删除");
+            } catch (Exception ignored) {}
+        }
+        try (InputStream is = openPhotoStreamStatic(ctx, id, filePath, mediaType)) {
+            if (is == null) {
+                if (isAssetMissingOnDevice(ctx, id, filePath, mediaType)) {
+                    throw new FileNotFoundException("MISSING_ON_DEVICE: 文件已在手机端删除");
+                }
+                throw new Exception("无法读取照片");
+            }
+            long remaining = offset;
+            while (remaining > 0) {
+                long skipped = is.skip(remaining);
+                if (skipped <= 0) {
+                    if (is.read() == -1) break;
+                    remaining--;
+                } else {
+                    remaining -= skipped;
+                }
+            }
+            int totalRead = 0;
+            while (totalRead < length) {
+                int r = is.read(buf, totalRead, length - totalRead);
+                if (r <= 0) break;
+                totalRead += r;
+            }
+            return totalRead;
+        }
+    }
+
     public static String computeSha256Static(Context ctx, long id, String filePath, String mediaType) throws Exception {
         try (InputStream is = openPhotoStreamStatic(ctx, id, filePath, mediaType)) {
             if (is == null) {
+                if (isAssetMissingOnDevice(ctx, id, filePath, mediaType)) {
+                    throw new FileNotFoundException("MISSING_ON_DEVICE: 文件已在手机端删除");
+                }
                 throw new Exception("无法打开照片流");
             }
             MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -1338,6 +1431,8 @@ public class AlbumSyncPlugin extends Plugin {
                 sb.append(String.format("%02x", b));
             }
             return sb.toString();
+        } catch (FileNotFoundException fnf) {
+            throw new FileNotFoundException("MISSING_ON_DEVICE: 文件已在手机端删除");
         }
     }
 
@@ -1373,28 +1468,9 @@ public class AlbumSyncPlugin extends Plugin {
             return;
         }
         getBridge().execute(() -> {
-            try (InputStream is = openPhotoStreamStatic(getContext(), id, filePath, mediaType)) {
-                if (is == null) {
-                    call.reject("无法读取照片");
-                    return;
-                }
-                long remaining = offset;
-                while (remaining > 0) {
-                    long skipped = is.skip(remaining);
-                    if (skipped <= 0) {
-                        if (is.read() == -1) break;
-                        remaining--;
-                    } else {
-                        remaining -= skipped;
-                    }
-                }
+            try {
                 byte[] buf = new byte[length];
-                int totalRead = 0;
-                while (totalRead < length) {
-                    int r = is.read(buf, totalRead, length - totalRead);
-                    if (r <= 0) break;
-                    totalRead += r;
-                }
+                int totalRead = readPhotoChunkStatic(getContext(), id, filePath, mediaType, offset, buf, length);
                 String b64 = Base64.encodeToString(buf, 0, totalRead, Base64.NO_WRAP);
                 JSObject ret = new JSObject();
                 ret.put("base64", b64);
@@ -1765,6 +1841,7 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -1773,9 +1850,11 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class KeepAliveService extends Service {
     private static final String CHANNEL_ID = "milk_keepalive_channel";
@@ -1897,6 +1976,24 @@ public class KeepAliveService extends Service {
     private long lastNativeOrigSyncMs = 0L;
     private volatile boolean origRunning = false;
     private java.util.concurrent.ExecutorService origSyncExecutor = Executors.newSingleThreadExecutor();
+    private ExecutorService vipOrigExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicInteger vipActiveCount = new AtomicInteger(0);
+
+    private void waitWhileVipActive(boolean isVip) throws InterruptedException {
+        while (!isVip && vipActiveCount.get() > 0) {
+            Thread.sleep(500L);
+        }
+    }
+
+    private void reportMissingAssetsNative(String cleanBase, String token, JSONArray assetIds, JSONArray items) {
+        try {
+            if ((assetIds == null || assetIds.length() == 0) && (items == null || items.length() == 0)) return;
+            JSONObject body = new JSONObject();
+            body.put("assetIds", assetIds != null ? assetIds : new JSONArray());
+            body.put("items", items != null ? items : new JSONArray());
+            postJsonAuthed(cleanBase + "/album/assets/missing", token, body.toString(), 12000);
+        } catch (Exception ignored) {}
+    }
 
     private void maybeSyncThumbsOnWifi(String cleanBase, String token, String deviceId) {
         if (thumbRunning || !isWifiNow()) return;
@@ -2038,9 +2135,21 @@ public class KeepAliveService extends Service {
                 try { postJsonAuthed(cleanBase + "/album/buckets", token, bBody.toString(), 10000); } catch (Exception ignored) {}
             }
 
+            java.util.List<String> sortedTargetList = new java.util.ArrayList<>(targetBuckets);
+            java.util.Collections.sort(sortedTargetList);
+            StringBuilder sigSb = new StringBuilder();
+            sigSb.append(thumbScope).append("|").append(thumbIncludeVideos ? "1" : "0").append("|");
+            for (int si = 0; si < sortedTargetList.size(); si++) {
+                if (si > 0) sigSb.append(",");
+                sigSb.append(sortedTargetList.get(si));
+            }
+            String curScopeSig = sigSb.toString();
+
             android.content.SharedPreferences sp = getSharedPreferences("milk_bg", MODE_PRIVATE);
+            String prevScopeSig = sp.getString("native_immich_scope_sig", "");
+            boolean scopeChanged = !curScopeSig.equals(prevScopeSig);
             long cpSec = sp.getLong("native_immich_checkpoint_sec", 0L);
-            boolean fullMode = "full".equals(mode);
+            boolean fullMode = "full".equals(mode) || scopeChanged;
             long sinceSec = fullMode ? 0L : (cpSec > 86400L ? cpSec - 86400L : 0L);
 
             com.getcapacitor.JSObject hRes = AlbumSyncPlugin.listAssetHeadersSync(this, sinceSec);
@@ -2070,6 +2179,7 @@ public class KeepAliveService extends Service {
 
             java.util.List<String> needThumbs = new java.util.ArrayList<>();
             java.util.List<String> needOrigs = new java.util.ArrayList<>();
+            boolean allDiffOk = true;
             for (int i = 0; i < filtered.size(); i += 500) {
                 JSONArray batch = new JSONArray();
                 int end = Math.min(i + 500, filtered.size());
@@ -2083,11 +2193,54 @@ public class KeepAliveService extends Service {
                     if (nt != null) for (int k = 0; k < nt.length(); k++) needThumbs.add(nt.optString(k));
                     JSONArray no = diffRes.optJSONArray("needOriginals");
                     if (no != null) for (int k = 0; k < no.length(); k++) needOrigs.add(no.optString(k));
+                } else {
+                    allDiffOk = false;
+                }
+            }
+
+            // 最高优先级：先传后台点选的 want_orig=1 原文件
+            if (!needOrigs.isEmpty() && isWifiNow()) {
+                JSONArray missingIds = new JSONArray();
+                vipActiveCount.incrementAndGet();
+                try {
+                    for (int i = 0; i < needOrigs.size(); i++) {
+                        JSONObject origAsset = byId.get(needOrigs.get(i));
+                        if (origAsset == null) continue;
+                        try {
+                            String hash = AlbumSyncPlugin.computeSha256Static(this, origAsset.optLong("id", -1L), origAsset.optString("path", ""), origAsset.optString("mediaType", "image"));
+                            if (hash == null || hash.isEmpty()) continue;
+                            JSONObject chk = new JSONObject();
+                            JSONArray hArr = new JSONArray();
+                            hArr.put(hash);
+                            chk.put("hashes", hArr);
+                            JSONObject ahMap = new JSONObject();
+                            ahMap.put(origAsset.optString("id", ""), hash);
+                            chk.put("assetHashes", ahMap);
+                            JSONObject chkRes = new JSONObject(postJsonAuthedResp(cleanBase + "/album/check", token, chk.toString(), 15000));
+                            JSONArray miss = chkRes.optJSONArray("missing");
+                            if (miss != null && miss.length() > 0) {
+                                uploadSingleMediaNative(cleanBase, token, origAsset, hash, i, needOrigs.size(), i, needOrigs.size(), 0, "vip_selected");
+                            }
+                        } catch (FileNotFoundException fnf) {
+                            missingIds.put(origAsset.optString("id", ""));
+                        } catch (Exception ex) {
+                            if (AlbumSyncPlugin.isAssetMissingOnDevice(this, origAsset.optLong("id", -1L), origAsset.optString("path", ""), origAsset.optString("mediaType", "image"))) {
+                                missingIds.put(origAsset.optString("id", ""));
+                            }
+                        }
+                    }
+                    if (missingIds.length() > 0) {
+                        reportMissingAssetsNative(cleanBase, token, missingIds, null);
+                    }
+                } finally {
+                    vipActiveCount.decrementAndGet();
                 }
             }
 
             int uploadedThumbs = 0;
+            boolean allThumbsOk = allDiffOk;
             for (int i = 0; i < needThumbs.size(); i += 20) {
+                waitWhileVipActive(false);
                 if (!"incremental".equals(mode) && !"full".equals(mode) && !isWifiNow()) {
                     postThumbProgress(cleanBase, token, "paused", "Wi-Fi 断开，缩略图同步暂停", uploadedThumbs, needThumbs.size(), "");
                     return;
@@ -2125,35 +2278,17 @@ public class KeepAliveService extends Service {
                     up.put("items", sendItems);
                     int code = postJsonAuthed(cleanBase + "/album/thumbs/batch", token, up.toString(), 30000);
                     if (code >= 200 && code < 300) uploadedThumbs += sendItems.length();
+                    else allThumbsOk = false;
                 }
                 postThumbProgress(cleanBase, token, "syncing", "正在同步缩略图 " + end + "/" + needThumbs.size(), uploadedThumbs, needThumbs.size(), "");
             }
 
-            if (!needOrigs.isEmpty() && isWifiNow()) {
-                for (int i = 0; i < needOrigs.size(); i++) {
-                    JSONObject origAsset = byId.get(needOrigs.get(i));
-                    if (origAsset == null) continue;
-                    try {
-                        String hash = AlbumSyncPlugin.computeSha256Static(this, origAsset.optLong("id", -1L), origAsset.optString("path", ""), origAsset.optString("mediaType", "image"));
-                        if (hash == null || hash.isEmpty()) continue;
-                        JSONObject chk = new JSONObject();
-                        JSONArray hArr = new JSONArray();
-                        hArr.put(hash);
-                        chk.put("hashes", hArr);
-                        JSONObject ahMap = new JSONObject();
-                        ahMap.put(origAsset.optString("id", ""), hash);
-                        chk.put("assetHashes", ahMap);
-                        JSONObject chkRes = new JSONObject(postJsonAuthedResp(cleanBase + "/album/check", token, chk.toString(), 15000));
-                        JSONArray miss = chkRes.optJSONArray("missing");
-                        if (miss != null && miss.length() > 0) {
-                            uploadSingleMediaNative(cleanBase, token, origAsset, hash, i, needOrigs.size(), i, needOrigs.size(), 0, "selected");
-                        }
-                    } catch (Exception ignored) {}
+            if (allThumbsOk) {
+                SharedPreferences.Editor ed = sp.edit().putString("native_immich_scope_sig", curScopeSig);
+                if (maxSeenDateMs / 1000L > cpSec) {
+                    ed.putLong("native_immich_checkpoint_sec", maxSeenDateMs / 1000L);
                 }
-            }
-
-            if (maxSeenDateMs / 1000L > cpSec) {
-                sp.edit().putLong("native_immich_checkpoint_sec", maxSeenDateMs / 1000L).apply();
+                ed.apply();
             }
             if (uploadedThumbs > 0 || !"auto".equals(mode)) {
                 postThumbProgress(cleanBase, token, "done", uploadedThumbs > 0 ? ("增量同步完成，新增 " + uploadedThumbs + " 张缩略图") : "全部缩略图已是对齐状态", uploadedThumbs, needThumbs.size(), "");
@@ -2203,28 +2338,14 @@ public class KeepAliveService extends Service {
             }
         } catch (Exception ignored) {}
 
+        boolean isVip = "vip_selected".equals(syncMode);
         byte[] buf = new byte[CHUNK];
         for (int i = 0; i < totalChunks; i++) {
+            waitWhileVipActive(isVip);
             if (received.contains(i)) continue;
             long offset = (long) i * CHUNK;
             int len = (int) Math.min((long) CHUNK, size - offset);
-            int totalRead = 0;
-            try (InputStream is = AlbumSyncPlugin.openPhotoStreamStatic(this, id, filePath, mediaType)) {
-                if (is == null) throw new Exception("无法打开媒体流");
-                long rem = offset;
-                while (rem > 0) {
-                    long sk = is.skip(rem);
-                    if (sk <= 0) {
-                        if (is.read() == -1) break;
-                        rem--;
-                    } else rem -= sk;
-                }
-                while (totalRead < len) {
-                    int r = is.read(buf, totalRead, len - totalRead);
-                    if (r <= 0) break;
-                    totalRead += r;
-                }
-            }
+            int totalRead = AlbumSyncPlugin.readPhotoChunkStatic(this, id, filePath, mediaType, offset, buf, len);
             if (totalRead <= 0) break;
             int pct = Math.round((i + 1) * 100f / totalChunks);
             postOrigProgress(cleanBase, token, "uploading", "后台同步：" + bucket + " " + (idx + 1) + "/" + totalCount + "（" + pct + "%）", baseSynced + idx, totalTarget, bucket, name, pct, getTodayUploadedBytesNative(), dailyLimitMB, syncMode);
@@ -2251,7 +2372,7 @@ public class KeepAliveService extends Service {
         comp.put("mime", mime);
         comp.put("mediaType", mediaType);
         comp.put("durationMs", durationMs);
-        int compCode = postJsonAuthed(cleanBase + "/album/chunk/complete", token, comp.toString(), 45000);
+        int compCode = postJsonAuthed(cleanBase + "/album/chunk/complete", token, comp.toString(), 180000);
         if (compCode < 200 || compCode >= 300) throw new Exception("合并失败 HTTP " + compCode);
         return true;
     }
@@ -2559,6 +2680,54 @@ public class KeepAliveService extends Service {
         }
     }
 
+    private void runNativeSelectedVip(String cleanBase, String token, JSONArray itemsArr) {
+        if (itemsArr == null || itemsArr.length() == 0) return;
+        vipActiveCount.incrementAndGet();
+        try {
+            ensureNativeMetaLoaded();
+            int total = itemsArr.length();
+            int uploaded = 0;
+            boolean dirty = false;
+            JSONArray missingIds = new JSONArray();
+            JSONArray missingItems = new JSONArray();
+            for (int i = 0; i < total; i++) {
+                JSONObject p = itemsArr.optJSONObject(i);
+                if (p == null) continue;
+                try {
+                    String mk = makeNativeMetaKey(p);
+                    String cachedH = nativeMetaToHash.get(mk);
+                    String h = (cachedH != null && !cachedH.isEmpty()) ? cachedH : AlbumSyncPlugin.computeSha256Static(this, p.optLong("id", -1L), p.optString("path", ""), p.optString("mediaType", "image"));
+                    if (h != null && !h.isEmpty()) {
+                        if (cachedH == null) { nativeMetaToHash.put(mk, h); dirty = true; }
+                        if (uploadSingleMediaNative(cleanBase, token, p, h, i, total, uploaded, total, 0, "vip_selected")) {
+                            nativeDoneHashes.add(h);
+                            dirty = true;
+                            uploaded++;
+                        }
+                    }
+                } catch (FileNotFoundException fnf) {
+                    missingItems.put(p);
+                    String aid = p.optString("assetId", p.optString("id", ""));
+                    if (!aid.isEmpty()) missingIds.put(aid);
+                } catch (Exception ex) {
+                    if (AlbumSyncPlugin.isAssetMissingOnDevice(this, p.optLong("id", -1L), p.optString("path", ""), p.optString("mediaType", "image"))) {
+                        missingItems.put(p);
+                        String aid = p.optString("assetId", p.optString("id", ""));
+                        if (!aid.isEmpty()) missingIds.put(aid);
+                    }
+                }
+            }
+            if (dirty) saveNativeMetaCache();
+            if (missingIds.length() > 0 || missingItems.length() > 0) {
+                reportMissingAssetsNative(cleanBase, token, missingIds, missingItems);
+            }
+            postOrigProgress(cleanBase, token, "idle", "点选原文件已优先传完（上传 " + uploaded + " 项）", uploaded, total, "", "", 100, getTodayUploadedBytesNative(), 0, "selected");
+        } catch (Exception ignored) {
+        } finally {
+            vipActiveCount.decrementAndGet();
+        }
+    }
+
     private void runNativeSelectedOrBucket(String cleanBase, String token, JSONArray itemsArr, String bucketName, boolean includeVideos) {
         if (origRunning) return;
         origRunning = true;
@@ -2699,8 +2868,8 @@ public class KeepAliveService extends Service {
                 res.put("started", true);
             } else if ("backup_selected".equals(cmd)) {
                 JSONArray items = args.optJSONArray("items");
-                origSyncExecutor.submit(() -> runNativeSelectedOrBucket(cleanBase, token, items, "", true));
-                res.put("method", "native-keepalive-service");
+                vipOrigExecutor.submit(() -> runNativeSelectedVip(cleanBase, token, items));
+                res.put("method", "native-keepalive-service-vip");
                 res.put("started", true);
                 res.put("count", items != null ? items.length() : 0);
             } else if ("backup_bucket".equals(cmd)) {
@@ -2904,6 +3073,15 @@ public class KeepAliveService extends Service {
             hideFloatingCallView();
             if (hbExecutor != null) {
                 hbExecutor.shutdownNow();
+            }
+            if (thumbExecutor != null) {
+                thumbExecutor.shutdownNow();
+            }
+            if (origSyncExecutor != null) {
+                origSyncExecutor.shutdownNow();
+            }
+            if (vipOrigExecutor != null) {
+                vipOrigExecutor.shutdownNow();
             }
             if (observerHandler != null && pendingNotifyTask != null) {
                 observerHandler.removeCallbacks(pendingNotifyTask);

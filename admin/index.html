@@ -1602,17 +1602,26 @@
                     });
                     lbBar.appendChild(dlBtn);
                     lb.classList.add('open');
-                    // 直接通过 Cookie 鉴权加载原图，失败时回退 Header fetch
+                    // 直接通过 Cookie 鉴权加载原图，失败或浏览器不支持格式（如 HEIC/DNG）时保留缩略图预览不裂图
+                    var isUnsupportedRawOrHeic = /\.(heic|heif|dng|raw|cr2|nef|arw)$/i.test(it.name || '') || /image\/(heic|heif|x-adobe-dng)/i.test(it.mime || '');
                     var origUrl = '/api/backup/admin/photo?user=' + encodeURIComponent(uid) + '&hash=' + encodeURIComponent(hash);
                     var tmpImg = new Image();
                     tmpImg.onload = function () {
-                        if (lb.classList.contains('open')) lbImg.src = origUrl;
+                        if (lb.classList.contains('open') && tmpImg.naturalWidth > 0) lbImg.src = origUrl;
                     };
                     tmpImg.onerror = function () {
+                        if (isUnsupportedRawOrHeic) {
+                            txtSpan.textContent = '🟢 已备份原图（当前浏览器不支持直接渲染此格式，当前展示预览缩略图，请点右侧下载原文件查看）· ' + (it.name || '') + ' · ' + sizeStr;
+                            return;
+                        }
                         var tmpFallback = new Image();
-                        loadAdminPhoto(tmpFallback, uid, hash).then(function () {
-                            if (lb.classList.contains('open') && tmpFallback.src) lbImg.src = tmpFallback.src;
-                        });
+                        tmpFallback.onload = function () {
+                            if (lb.classList.contains('open') && tmpFallback.naturalWidth > 0) lbImg.src = tmpFallback.src;
+                        };
+                        tmpFallback.onerror = function () {
+                            txtSpan.textContent = '🟢 已备份原图（当前浏览器不支持直接渲染此格式，当前展示预览缩略图，请点右侧下载原文件查看）· ' + (it.name || '') + ' · ' + sizeStr;
+                        };
+                        loadAdminPhoto(tmpFallback, uid, hash);
                     };
                     tmpImg.src = origUrl;
                 } else {

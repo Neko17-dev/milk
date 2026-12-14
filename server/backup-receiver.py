@@ -561,6 +561,65 @@ def _build_legacy_backed_lookup(user_dir: Path) -> Tuple[dict, Dict[str, Tuple[s
     return idx, by_sig
 
 
+def _merge_and_dedup_placeholder_for_asset(conn: sqlite3.Connection, aid: str, bkt: str, sbkt: str, nm: str, snm: str, sz: int, ohash: str = "") -> None:
+    if not aid or aid.startswith("hash:") or aid.startswith("sig:"):
+        return
+    rows = conn.execute(
+        """
+        SELECT asset_id, has_orig, orig_hash, orig_rel, has_thumb, thumb_path, want_orig
+        FROM assets
+        WHERE asset_id != ?
+          AND (asset_id LIKE 'hash:%' OR asset_id LIKE 'sig:%')
+          AND ((? != '' AND orig_hash = ?) OR (bucket = ? AND name = ? AND size = ?) OR (safe_bucket = ? AND safe_name = ? AND size = ?))
+        """,
+        (aid, ohash, ohash, bkt, nm, sz, sbkt, snm, sz),
+    ).fetchall()
+    if not rows:
+        return
+    for r in rows:
+        conn.execute(
+            """
+            UPDATE assets SET
+                has_orig = CASE WHEN assets.has_orig = 1 THEN 1 ELSE ? END,
+                orig_hash = CASE WHEN assets.orig_hash != '' THEN assets.orig_hash ELSE ? END,
+                orig_rel = CASE WHEN assets.orig_rel != '' THEN assets.orig_rel ELSE ? END,
+                has_thumb = CASE WHEN assets.has_thumb = 1 THEN 1 ELSE ? END,
+                thumb_path = CASE WHEN assets.thumb_path != '' THEN assets.thumb_path ELSE ? END,
+                want_orig = CASE WHEN assets.has_orig = 1 OR ? = 1 THEN 0 WHEN assets.want_orig = 1 OR ? = 1 THEN 1 ELSE 0 END
+            WHERE asset_id = ?
+            """,
+            (
+                int(r["has_orig"] or 0),
+                str(r["orig_hash"] or ""),
+                str(r["orig_rel"] or ""),
+                int(r["has_thumb"] or 0),
+                str(r["thumb_path"] or ""),
+                int(r["has_orig"] or 0),
+                int(r["want_orig"] or 0),
+                aid,
+            ),
+        )
+        conn.execute("DELETE FROM assets WHERE asset_id = ?", (r["asset_id"],))
+
+
+def _dedup_all_placeholders(conn: sqlite3.Connection) -> None:
+    real_rows = conn.execute(
+        "SELECT asset_id, bucket, safe_bucket, name, safe_name, size, orig_hash FROM assets WHERE asset_id NOT LIKE 'hash:%' AND asset_id NOT LIKE 'sig:%'"
+    ).fetchall()
+    for rr in real_rows:
+        _merge_and_dedup_placeholder_for_asset(
+            conn,
+            str(rr["asset_id"]),
+            str(rr["bucket"] or "Other"),
+            str(rr["safe_bucket"] or "Other"),
+            str(rr["name"] or ""),
+            str(rr["safe_name"] or ""),
+            int(rr["size"] or 0),
+            str(rr["orig_hash"] or ""),
+        )
+    conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('dedup_v2', '1')")
+
+
 def db_upsert_backed_asset(user_dir: Path, photo_hash: str, meta: dict, asset_id: str = "") -> None:
     bkt = str(meta.get("bucket") or "Other")[:120]
     sbkt = str(meta.get("safeBucket") or safe_segment(bkt, "Other"))[:120]
@@ -581,7 +640,7 @@ def db_upsert_backed_asset(user_dir: Path, photo_hash: str, meta: dict, asset_id
             target_aid = asset_id.strip() if asset_id else ""
             if not target_aid:
                 row = conn.execute(
-                    "SELECT asset_id FROM assets WHERE orig_hash = ? OR (bucket = ? AND name = ? AND size = ?) OR (safe_bucket = ? AND safe_name = ? AND size = ?) LIMIT 1",
+                    "SELECT asset_id FROM assets WHERE orig_hash = ? OR (bucket = ? AND name = ? AND size = ?) OR (safe_bucket = ? AND safe_name = ? AND size = ?) ORDER BY CASE WHEN asset_id NOT LIKE 'hash:%' AND asset_id NOT LIKE 'sig:%' THEN 0 ELSE 1 END LIMIT 1",
                     (photo_hash, bkt, nm, sz, sbkt, snm, sz),
                 ).fetchone()
                 if row:
@@ -610,6 +669,7 @@ def db_upsert_backed_asset(user_dir: Path, photo_hash: str, meta: dict, asset_id
                 """,
                 (target_aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, photo_hash, rel, now_ms),
             )
+            _merge_and_dedup_placeholder_for_asset(conn, target_aid, bkt, sbkt, nm, snm, sz, photo_hash)
             conn.commit()
         finally:
             conn.close()
@@ -677,6 +737,7 @@ def _migrate_browse_worker(user_dir: Path) -> None:
         _, by_sig = _build_legacy_backed_lookup(user_dir)
         lock = get_album_db_lock(user_dir)
         migrated_items = 0
+        failed_files = 0
         for idx_f, fp in enumerate(files, 1):
             try:
                 data = json.loads(fp.read_text(encoding="utf-8"))
@@ -727,7 +788,7 @@ def _migrate_browse_worker(user_dir: Path) -> None:
                                 conn.close()
                         migrated_items += len(rows_to_upsert)
             except Exception:
-                pass
+                failed_files += 1
             with REMOTE_LOCK:
                 st = ALBUM_MIGRATIONS.get(key)
                 if st:
@@ -737,10 +798,27 @@ def _migrate_browse_worker(user_dir: Path) -> None:
         with lock:
             conn = open_album_db(user_dir)
             try:
+                _dedup_all_placeholders(conn)
                 conn.execute("INSERT OR REPLACE INTO kv (k, v) VALUES ('migrated_v1', '1')")
                 conn.commit()
             finally:
                 conn.close()
+        if failed_files == 0:
+            for fp in files:
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                if browse_dir.is_dir():
+                    browse_dir.rmdir()
+            except OSError:
+                pass
+            for leg_name in ("album_browse_cache.json", "album_browse_index.json"):
+                try:
+                    (user_dir / leg_name).unlink(missing_ok=True)
+                except OSError:
+                    pass
         with REMOTE_LOCK:
             ALBUM_MIGRATIONS[key] = {
                 "status": "done",
@@ -769,12 +847,20 @@ def ensure_album_migrated_async(user_dir: Path) -> dict:
 
     lock = get_album_db_lock(user_dir)
     already = False
+    dedup_done = False
     asset_cnt = 0
+    browse_dir = user_dir / "album_browse"
+    has_leftover_json = browse_dir.is_dir() and any(browse_dir.glob("*.json"))
     with lock:
         conn = open_album_db(user_dir)
         try:
             row = conn.execute("SELECT v FROM kv WHERE k = 'migrated_v1'").fetchone()
-            already = bool(row and row["v"] == "1")
+            already = bool(row and row["v"] == "1") and (not has_leftover_json)
+            drow = conn.execute("SELECT v FROM kv WHERE k = 'dedup_v2'").fetchone()
+            dedup_done = bool(drow and drow["v"] == "1")
+            if already and not dedup_done:
+                _dedup_all_placeholders(conn)
+                conn.commit()
             if not already:
                 asset_cnt = int(conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0])
         finally:
@@ -789,7 +875,6 @@ def ensure_album_migrated_async(user_dir: Path) -> dict:
     if asset_cnt == 0:
         _seed_album_index_into_db(user_dir)
 
-    browse_dir = user_dir / "album_browse"
     if not browse_dir.is_dir():
         with lock:
             conn = open_album_db(user_dir)
@@ -2542,6 +2627,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                             """,
                             (aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, leg_orig, leg_hash, leg_rel, now_ms),
                         )
+                        _merge_and_dedup_placeholder_for_asset(conn, aid, bkt, sbkt, nm, snm, sz, leg_hash)
 
                         row = conn.execute(
                             "SELECT has_thumb, thumb_path, has_orig, want_orig FROM assets WHERE asset_id = ?",
@@ -2634,6 +2720,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                             """,
                             (aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, has_th, trel, leg_orig, leg_hash, leg_rel, now_ms),
                         )
+                        _merge_and_dedup_placeholder_for_asset(conn, aid, bkt, sbkt, nm, snm, sz, leg_hash)
                         if has_th:
                             saved += 1
                     conn.commit()
@@ -2697,11 +2784,84 @@ class BackupHandler(BaseHTTPRequestHandler):
                             """,
                             (aid, bkt, sbkt, nm, snm, sz, dm, mime, mtype, dur, has_th, trel, leg_orig, leg_hash, leg_rel, now_ms),
                         )
+                        _merge_and_dedup_placeholder_for_asset(conn, aid, bkt, sbkt, nm, snm, sz, leg_hash)
                         saved += 1
                     conn.commit()
                 finally:
                     conn.close()
             self._send_json(200, {"ok": True, "count": saved})
+            return
+
+        # 手机端反馈已删除的幽灵资产，清理未备份的队列待传状态：POST /api/backup/album/assets/missing
+        if path in ("/api/backup/album/assets/missing", "/album/assets/missing"):
+            body = self._read_body(512 * 1024)
+            if body is None:
+                return
+            try:
+                meta = json.loads(body.decode("utf-8"))
+                raw_aids = [str(x).strip() for x in (meta.get("assetIds") or []) if str(x).strip()]
+                raw_items = meta.get("items") if isinstance(meta.get("items"), list) else []
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "无效的缺失资产列表"})
+                return
+
+            sigs_to_clear = set()
+            for it in raw_items:
+                if isinstance(it, dict):
+                    aid_it = str(it.get("assetId") or it.get("id") or "").strip()
+                    if aid_it and aid_it not in ("-1", "0", "None", "null"):
+                        raw_aids.append(aid_it)
+                    b_it = str(it.get("bucket") or "Other")
+                    n_it = str(it.get("name") or "")
+                    s_it = int(it.get("size", 0) or 0)
+                    sigs_to_clear.add(f"{b_it}|{n_it}|{s_it}")
+                    sigs_to_clear.add(f"{safe_segment(b_it, 'Other')}|{safe_segment(n_it, 'photo.jpg')}|{s_it}")
+
+            with REMOTE_LOCK:
+                q_entry = ALBUM_QUEUED_ITEMS.get(user_id)
+                if q_entry and isinstance(q_entry.get("sigs"), dict):
+                    for s in sigs_to_clear:
+                        q_entry["sigs"].pop(s, None)
+
+            cleaned = 0
+            resolved_user_dir = user_dir.resolve()
+            with get_album_db_lock(user_dir):
+                conn = open_album_db(user_dir)
+                try:
+                    target_aids = set(raw_aids)
+                    for it in raw_items:
+                        if not isinstance(it, dict):
+                            continue
+                        b_it = str(it.get("bucket") or "Other")
+                        n_it = str(it.get("name") or "")
+                        s_it = int(it.get("size", 0) or 0)
+                        for r in conn.execute(
+                            "SELECT asset_id FROM assets WHERE (bucket = ? AND name = ? AND size = ?) OR (safe_bucket = ? AND safe_name = ? AND size = ?)",
+                            (b_it, n_it, s_it, safe_segment(b_it, "Other"), safe_segment(n_it, "photo.jpg"), s_it),
+                        ).fetchall():
+                            target_aids.add(str(r["asset_id"]))
+
+                    for aid in target_aids:
+                        row = conn.execute("SELECT has_orig, thumb_path FROM assets WHERE asset_id = ?", (aid,)).fetchone()
+                        if not row:
+                            continue
+                        if int(row["has_orig"] or 0) == 1:
+                            conn.execute("UPDATE assets SET want_orig = 0 WHERE asset_id = ?", (aid,))
+                        else:
+                            trel = str(row["thumb_path"] or "")
+                            if trel:
+                                tfile = (user_dir / trel).resolve()
+                                if str(tfile).startswith(str(resolved_user_dir)) and tfile.is_file():
+                                    try:
+                                        tfile.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            conn.execute("DELETE FROM assets WHERE asset_id = ? AND has_orig = 0", (aid,))
+                        cleaned += 1
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(200, {"ok": True, "cleaned": cleaned})
             return
 
         # 客户端上报相册实时同步进度：POST /api/backup/album/progress
@@ -2889,6 +3049,18 @@ class BackupHandler(BaseHTTPRequestHandler):
                 return
             chunk_dir = get_chunk_dir(user_dir, upload_id)
             if not chunk_dir or total <= 0 or total > 4096 or not chunk_dir.is_dir():
+                idx_existing = load_album_index(user_dir)
+                existing_meta = idx_existing.get(photo_hash)
+                if isinstance(existing_meta, dict) and existing_meta.get("relPath") and (user_dir / existing_meta["relPath"]).is_file():
+                    db_upsert_backed_asset(user_dir, photo_hash, existing_meta, asset_id=asset_id)
+                    self._send_json(200, {
+                        "ok": True,
+                        "hash": photo_hash,
+                        "relPath": existing_meta["relPath"],
+                        "bytes": int(existing_meta.get("size", 0) or 0),
+                        "alreadyMerged": True,
+                    })
+                    return
                 self._send_json(400, {"ok": False, "error": "找不到分片目录"})
                 return
             missing = [i for i in range(total) if not (chunk_dir / f"{i}.part").is_file()]
