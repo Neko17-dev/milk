@@ -1530,14 +1530,16 @@ const addMessage = (message) => {
                 const cmd = text.replace(/\s+/g, '').toLowerCase();
                 if (cmd === '/测试拍一拍' || cmd === '/testpoke') {
                     DOMElements.messageInput.value = '';
-                    DOMElements.messageInput.style.height = '46px';
+                    DOMElements.messageInput.style.height = '';
+                    if (window._resetMessageInputCursor) window._resetMessageInputCursor();
                     if (typeof window._triggerPartnerPoke === 'function') window._triggerPartnerPoke();
                     if (typeof showNotification === 'function') showNotification('✦ 强制触发对方拍一拍', 'info', 1800);
                     return;
                 }
                 if (cmd === '/测试状态更新' || cmd === '/teststatus') {
                     DOMElements.messageInput.value = '';
-                    DOMElements.messageInput.style.height = '46px';
+                    DOMElements.messageInput.style.height = '';
+                    if (window._resetMessageInputCursor) window._resetMessageInputCursor();
                     if (typeof window._triggerStatusChange === 'function') window._triggerStatusChange();
                     if (typeof showNotification === 'function') showNotification('✦ 强制触发状态更新', 'info', 1800);
                     return;
@@ -1545,7 +1547,8 @@ const addMessage = (message) => {
             }
 
             DOMElements.messageInput.value = '';
-            DOMElements.messageInput.style.height = '46px';
+            DOMElements.messageInput.style.height = '';
+            if (window._resetMessageInputCursor) window._resetMessageInputCursor();
             if (imageFile && imageFile.size > MAX_IMAGE_SIZE) {
                 showNotification('图片大小不能超过5MB', 'error'); DOMElements.imageInput.value = ''; return;
             }
@@ -1643,7 +1646,8 @@ if (!isBatchMode && type === 'normal') {
             batchMessages.push({
                 id: Date.now() + batchMessages.length, text: text || '', image: imageOverride || null
             });
-            DOMElements.messageInput.value = ''; DOMElements.messageInput.style.height = '46px';
+            DOMElements.messageInput.value = ''; DOMElements.messageInput.style.height = '';
+            if (window._resetMessageInputCursor) window._resetMessageInputCursor();
             updateBatchPreview();
         }
 
@@ -1707,6 +1711,116 @@ if (!isBatchMode && type === 'normal') {
             const placeholder = "";
             DOMElements.messageInput.placeholder = placeholder.length > 20 ? placeholder.substring(0, 20) + "...": placeholder;
         }
+
+        (function () {
+            var _mirrorEl = null;
+            var _isComposing = false;
+            var _lastSelStart = 0;
+            var _lastSelEnd = 0;
+
+            function getEl() {
+                return (typeof DOMElements !== 'undefined' && DOMElements.messageInput) || document.getElementById('message-input');
+            }
+
+            function ensureMirror() {
+                if (_mirrorEl && _mirrorEl.isConnected) return _mirrorEl;
+                _mirrorEl = document.createElement('div');
+                _mirrorEl.setAttribute('aria-hidden', 'true');
+                _mirrorEl.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none;white-space:pre-wrap;word-break:break-word;overflow-wrap:break-word;box-sizing:border-box;';
+                document.body.appendChild(_mirrorEl);
+                return _mirrorEl;
+            }
+
+            function saveCursorPos(el) {
+                if (!el) return;
+                try {
+                    if (typeof el.selectionStart === 'number') {
+                        _lastSelStart = el.selectionStart;
+                        _lastSelEnd = typeof el.selectionEnd === 'number' ? el.selectionEnd : _lastSelStart;
+                    }
+                } catch (e) {}
+            }
+
+            window._resetMessageInputCursor = function () {
+                _lastSelStart = 0;
+                _lastSelEnd = 0;
+            };
+
+            window._syncMessageInputHeight = function () {
+                if (_isComposing) return;
+                var el = getEl();
+                if (!el) return;
+                var val = el.value || '';
+                if (!val) {
+                    if (el.style.height) el.style.height = '';
+                    return;
+                }
+                var cs = getComputedStyle(el);
+                var mirror = ensureMirror();
+                mirror.style.width = cs.width;
+                mirror.style.fontFamily = cs.fontFamily;
+                mirror.style.fontSize = cs.fontSize;
+                mirror.style.fontWeight = cs.fontWeight;
+                mirror.style.lineHeight = cs.lineHeight;
+                mirror.style.letterSpacing = cs.letterSpacing;
+                mirror.style.padding = cs.padding;
+                mirror.style.border = cs.border;
+                mirror.textContent = val.endsWith('\n') ? (val + ' ') : val;
+
+                var minH = parseFloat(cs.minHeight) || 42;
+                var maxH = parseFloat(cs.maxHeight) || 120;
+                var targetH = Math.max(minH, Math.min(mirror.scrollHeight, maxH));
+                var curH = parseFloat(el.style.height) || el.offsetHeight || minH;
+                if (Math.abs(targetH - curH) >= 1) {
+                    el.style.height = targetH + 'px';
+                }
+            };
+
+            window._insertAtMessageInputCursor = function (str) {
+                var el = getEl();
+                if (!el) return;
+                var val = el.value || '';
+                var start = _lastSelStart;
+                var end = _lastSelEnd;
+                if (document.activeElement === el && typeof el.selectionStart === 'number') {
+                    start = el.selectionStart;
+                    end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+                }
+                start = Math.max(0, Math.min(start, val.length));
+                end = Math.max(start, Math.min(end, val.length));
+                if (typeof el.setRangeText === 'function') {
+                    el.setRangeText(str, start, end, 'end');
+                } else {
+                    el.value = val.slice(0, start) + str + val.slice(end);
+                }
+                var nextPos = start + str.length;
+                _lastSelStart = nextPos;
+                _lastSelEnd = nextPos;
+                el.focus();
+                try { el.setSelectionRange(nextPos, nextPos); } catch (e) {}
+                window._syncMessageInputHeight();
+            };
+
+            window._bindMessageInputHelpers = function (el) {
+                if (!el || el.dataset.cursorBound === '1') return;
+                el.dataset.cursorBound = '1';
+                el.addEventListener('compositionstart', function () {
+                    _isComposing = true;
+                });
+                el.addEventListener('compositionend', function () {
+                    _isComposing = false;
+                    saveCursorPos(el);
+                    window._syncMessageInputHeight();
+                });
+                ['keyup', 'mouseup', 'touchend', 'click', 'select'].forEach(function (evt) {
+                    el.addEventListener(evt, function () { saveCursorPos(el); });
+                });
+                el.addEventListener('input', function (e) {
+                    if (!e.isComposing) _isComposing = false;
+                    saveCursorPos(el);
+                });
+            };
+        })();
 
         function positionTypingIndicator() {
             var tiW = document.getElementById('typing-indicator-wrapper');

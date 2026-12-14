@@ -2858,13 +2858,15 @@ playlist.style.top = (rect.top + (player.classList.contains('collapsed') ? 65 : 
             });
 
             DOMElements.sendBtn.addEventListener('click', () => isBatchMode ? addToBatch(): sendMessage());
+            if (window._bindMessageInputHelpers) window._bindMessageInputHelpers(DOMElements.messageInput);
             DOMElements.messageInput.addEventListener('keydown', e => {
+                if (e.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault(); isBatchMode ? addToBatch(): sendMessage();
                 }
             });
-            DOMElements.messageInput.addEventListener('input', () => {
-                DOMElements.messageInput.style.height = 'auto'; DOMElements.messageInput.style.height = `${Math.min(DOMElements.messageInput.scrollHeight, 120)}px`;
+            DOMElements.messageInput.addEventListener('input', e => {
+                if (!e.isComposing && window._syncMessageInputHeight) window._syncMessageInputHeight();
             });
 
 

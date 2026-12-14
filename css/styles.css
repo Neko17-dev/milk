@@ -1135,13 +1135,18 @@
             outline: none;
             max-height: 120px;
             min-height: 46px;
-            transition: var(--transition);
+            transition: border-color 0.25s ease, background-color 0.25s ease;
             font-weight: 500;
             font-family: var(--font-family);
             font-size: inherit;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
+            line-height: 1.4;
+            white-space: pre-wrap;
+            word-break: break-word;
+            overflow-wrap: break-word;
+            overflow-x: hidden;
+            overflow-y: auto;
+            -webkit-user-select: text;
+            user-select: text;
         }
         .message-input:focus {
             border-color: var(--accent-color);
