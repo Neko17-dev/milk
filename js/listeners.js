@@ -107,7 +107,7 @@ if (target.classList.contains('delete-btn')) {
                 throttledSaveData();
             });
 
-            DOMElements.batchPreview.addEventListener('click', (e) => {
+            DOMElements.batchPreview.addEventListener('click', async (e) => {
                 const removeBtn = e.target.closest('.batch-preview-remove');
                 if (removeBtn) {
                     const index = removeBtn.closest('.batch-preview-item').dataset.index;
@@ -120,8 +120,13 @@ if (target.classList.contains('delete-btn')) {
                     const index = parseInt(item.dataset.index);
                     const msg = batchMessages[index];
                     if (!msg || msg.image) return;
-                    const newText = prompt('编辑内容：', msg.text);
-                    if (newText !== null) {
+                    const newText = await window.showInputModal({
+                        title: '编辑待发消息',
+                        defaultValue: msg.text || '',
+                        multiline: true,
+                        rows: 3
+                    });
+                    if (newText !== null && newText.trim() !== '') {
                         batchMessages[index].text = newText.trim();
                         updateBatchPreview();
                     }
@@ -1446,14 +1451,19 @@ if (_cancelEnvEl) _cancelEnvEl.addEventListener('click', () => {
             showNotification('新会话已创建', 'success');
         });
 
-        DOMElements.sessionModal.list.addEventListener('click', (e) => {
+        DOMElements.sessionModal.list.addEventListener('click', async (e) => {
             const item = e.target.closest('.session-item');
             if (!item) return;
             const sessionId = item.dataset.id;
 
             if (e.target.closest('.rename')) {
                 const session = sessionList.find(s => s.id === sessionId);
-                const newName = prompt('输入新的会话名称:', session.name);
+                if (!session) return;
+                const newName = await window.showInputModal({
+                    title: '重命名会话',
+                    defaultValue: session.name || '',
+                    placeholder: '输入新的会话名称…'
+                });
                 if (newName && newName.trim()) {
                     session.name = newName.trim();
                     localforage.setItem(`${APP_PREFIX}sessionList`, sessionList); 

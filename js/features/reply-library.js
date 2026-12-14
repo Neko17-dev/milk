@@ -842,9 +842,24 @@ function _renderEmojiTab(list, itemsToRender) {
             const div = document.createElement('div');
             div.className = 'emoji-item';
             div.style.position = 'relative';
+            div.title = '点击编辑 Emoji';
             div.innerHTML = `<span style="pointer-events:none;">${item}</span><span class="emoji-custom-del" style="position:absolute;top:-4px;right:-4px;font-size:10px;background:var(--text-secondary);color:#fff;border-radius:50%;width:14px;height:14px;display:flex;align-items:center;justify-content:center;cursor:pointer;opacity:0;transition:opacity 0.2s;">×</span>`;
             div.addEventListener('mouseenter', () => div.querySelector('.emoji-custom-del').style.opacity = '1');
             div.addEventListener('mouseleave', () => div.querySelector('.emoji-custom-del').style.opacity = '0');
+            div.addEventListener('click', async e => {
+                if (e.target.closest('.emoji-custom-del')) return;
+                const val = await window.showInputModal({
+                    title: '编辑 Emoji',
+                    defaultValue: item,
+                    placeholder: '请输入 Emoji（支持组合表情）'
+                });
+                if (val && val.trim()) {
+                    customEmojis[idx] = val.trim();
+                    throttledSaveData();
+                    renderReplyLibrary();
+                    showNotification('✓ Emoji 已更新', 'success');
+                }
+            });
             div.querySelector('.emoji-custom-del').addEventListener('click', e => {
                 e.stopPropagation();
                 customEmojis.splice(idx, 1);
@@ -1355,34 +1370,56 @@ function deleteItem(index) {
     renderReplyLibrary();
 }
 
-function editItem(index, oldText) {
+async function editItem(index, oldText) {
     let newText;
     if (currentSubTab === 'intros') {
-        const parts = oldText.split('|');
-        const l1 = prompt('修改主标题:', parts[0]);
-        if (l1 === null) return;
-        const l2 = prompt('修改副标题:', parts[1] || '');
-        if (l2 === null) return;
-        newText = `${l1}|${l2}`;
+        const parts = String(oldText || '').split('|');
+        const res = await window.showInputModal({
+            title: '编辑开场动画',
+            fields: [
+                { key: 'l1', label: '主标题', defaultValue: parts[0] || '', placeholder: '如: 𝑳𝒐𝒗𝒆', required: true },
+                { key: 'l2', label: '副标题', defaultValue: parts.slice(1).join('|') || '', placeholder: '如: 若要由我来谈论爱的话' }
+            ],
+            validate: (v) => (!v.l1.trim() ? '主标题不能为空' : null)
+        });
+        if (!res) return;
+        newText = `${res.l1.trim()}|${(res.l2 || '').trim()}`;
     } else {
-        newText = prompt('修改内容:', oldText);
+        const catName = getCategoryName(currentSubTab);
+        newText = await window.showInputModal({
+            title: `编辑${catName}`,
+            defaultValue: oldText,
+            multiline: true,
+            rows: currentSubTab === 'custom' ? 5 : 3,
+            placeholder: `请输入${catName}内容…`
+        });
     }
     if (newText === null || newText.trim() === '') return;
+    const trimmed = newText.trim();
+    if (trimmed !== oldText) {
+        const disSet = _getDisabledItemsSet();
+        if (disSet.has(oldText)) {
+            disSet.delete(oldText);
+            disSet.add(trimmed);
+            _saveDisabledItemsSet(disSet);
+        }
+    }
     if (_tabHasGroups()) {
         const ctx = _getGroupCtx();
         if (ctx.groups) {
             ctx.groups.forEach(g => {
-                if (g.items) { const i = g.items.indexOf(oldText); if (i >= 0) g.items[i] = newText.trim(); }
+                if (g.items) { const i = g.items.indexOf(oldText); if (i >= 0) g.items[i] = trimmed; }
             });
         }
     }
-    if (currentMajorTab === 'reply' && currentSubTab === 'custom') customReplies[index] = newText.trim();
-    else if (currentSubTab === 'pokes') customPokes[index] = newText.trim();
-    else if (currentSubTab === 'statuses') customStatuses[index] = newText.trim();
-    else if (currentSubTab === 'mottos') customMottos[index] = newText.trim();
-    else if (currentSubTab === 'intros') customIntros[index] = newText.trim();
+    if (currentMajorTab === 'reply' && currentSubTab === 'custom') customReplies[index] = trimmed;
+    else if (currentSubTab === 'pokes') customPokes[index] = trimmed;
+    else if (currentSubTab === 'statuses') customStatuses[index] = trimmed;
+    else if (currentSubTab === 'mottos') customMottos[index] = trimmed;
+    else if (currentSubTab === 'intros') customIntros[index] = trimmed;
     throttledSaveData();
     renderReplyLibrary();
+    showNotification('✓ 修改已保存', 'success');
 }
 
 function renderEmptyState(text) {
@@ -2285,12 +2322,16 @@ function initReplyLibraryListeners() {
 
     const addBtn = document.getElementById('add-custom-reply');
     if (addBtn) {
-        addBtn.addEventListener('click', () => {
+        addBtn.addEventListener('click', async () => {
             if (currentSubTab === 'stickers') {
                 document.getElementById('sticker-file-input')?.click(); return;
             }
             if (currentSubTab === 'emojis') {
-                const input = prompt('请输入要添加的 Emoji（支持组合表情）:');
+                const input = await window.showInputModal({
+                    title: '添加 Emoji',
+                    defaultValue: '',
+                    placeholder: '请输入要添加的 Emoji（支持组合表情）'
+                });
                 if (input?.trim()) {
                     customEmojis.push(input.trim());
                     throttledSaveData(); renderReplyLibrary();
@@ -2303,12 +2344,25 @@ function initReplyLibraryListeners() {
             }
             let input;
             if (currentSubTab === 'intros') {
-                const l1 = prompt('请输入主标题 (如: 𝑳𝒐𝒗𝒆):');
-                if (!l1) return;
-                const l2 = prompt('请输入副标题 (如: 若要由我来谈论爱的话):');
-                input = `${l1}|${l2}`;
+                const res = await window.showInputModal({
+                    title: '新增开场动画',
+                    fields: [
+                        { key: 'l1', label: '主标题', defaultValue: '', placeholder: '如: 𝑳𝒐𝒗𝒆', required: true },
+                        { key: 'l2', label: '副标题', defaultValue: '', placeholder: '如: 若要由我来谈论爱的话' }
+                    ],
+                    validate: (v) => (!v.l1.trim() ? '主标题不能为空' : null)
+                });
+                if (!res) return;
+                input = `${res.l1.trim()}|${(res.l2 || '').trim()}`;
             } else {
-                input = prompt(`请输入新的${getCategoryName(currentSubTab)}:`);
+                const catName = getCategoryName(currentSubTab);
+                input = await window.showInputModal({
+                    title: `新增${catName}`,
+                    defaultValue: '',
+                    multiline: true,
+                    rows: 3,
+                    placeholder: `请输入新的${catName}…`
+                });
             }
             if (input?.trim()) {
                 const val = input.trim();
@@ -2448,8 +2502,15 @@ function setupAvatarFrameSettings() {
 
         const urlBtn = document.getElementById(`${type}-frame-url-btn-2`);
         if (urlBtn) {
-            urlBtn.addEventListener('click', () => {
-                const url = prompt('请输入头像框图片的URL地址（支持 png/webp/gif）:');
+            urlBtn.addEventListener('click', async () => {
+                const curSrc = (settings[settingsKey] && typeof settings[settingsKey].src === 'string' && /^https?:\/\//i.test(settings[settingsKey].src))
+                    ? settings[settingsKey].src
+                    : '';
+                const url = await window.showInputModal({
+                    title: '设置头像框图片 URL',
+                    defaultValue: curSrc,
+                    placeholder: '请输入图片 URL（支持 png/webp/gif）'
+                });
                 if (!url?.trim()) return;
                 const trimmed = url.trim();
                 const img = new Image();

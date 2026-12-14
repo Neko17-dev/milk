@@ -230,7 +230,7 @@ function initThemeEditor() {
     };
     
     const renameBtn = document.getElementById('rename-theme-preset-btn');
-    if(renameBtn) renameBtn.onclick = () => {
+    if(renameBtn) renameBtn.onclick = async () => {
         const selector = document.getElementById('theme-preset-selector');
         const selectedId = selector && selector.value;
         if (!selectedId || !selectedId.startsWith('custom-')) {
@@ -239,12 +239,16 @@ function initThemeEditor() {
         }
         const theme = customThemes.find(t => t.id === selectedId);
         if (!theme) return;
-        const newName = prompt('输入新名称：', theme.name);
+        const newName = await window.showInputModal({
+            title: '重命名主题方案',
+            defaultValue: theme.name || '',
+            placeholder: '输入新名称…'
+        });
         if (!newName || !newName.trim()) return;
         theme.name = newName.trim();
         saveCustomThemes();
         populateThemeSelector();
-        showNotification(`已重命名为「${newName}」`, 'success');
+        showNotification(`已重命名为「${theme.name}」`, 'success');
     };
 
     const delBtn = document.getElementById('delete-theme-preset-btn');
@@ -429,8 +433,12 @@ function initThemeEditor() {
             }
         }
         
-        function saveCurrentThemeAsPreset() {
-            const presetName = prompt("请输入新主题方案的名称：");
+        async function saveCurrentThemeAsPreset() {
+            const presetName = await window.showInputModal({
+                title: '保存为新主题方案',
+                defaultValue: '',
+                placeholder: '请输入新主题方案的名称…'
+            });
             if (!presetName || !presetName.trim()) return;
 
             const newTheme = {
@@ -731,7 +739,11 @@ function populateThemeSelector() {
             const saveBtn = document.getElementById('save-theme-scheme-btn');
             if (saveBtn) {
                 saveBtn.onclick = async () => {
-                    const name = prompt('请为当前主题方案命名：', `方案 ${themeSchemes.length + 1}`);
+                    const name = await window.showInputModal({
+                        title: '保存主题方案',
+                        defaultValue: `方案 ${themeSchemes.length + 1}`,
+                        placeholder: '请为当前主题方案命名…'
+                    });
                     if (!name || !name.trim()) return;
                     const scheme = await captureCurrentSchemeAsync();
                     scheme.id = `scheme-${Date.now()}`;

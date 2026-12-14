@@ -1286,6 +1286,163 @@ const addMessage = (message) => {
     throttledSaveData();
 };
 
+        window.showInputModal = function (options) {
+            options = options || {};
+            return new Promise((resolve) => {
+                const isMulti = Array.isArray(options.fields) && options.fields.length > 0;
+                const overlay = document.createElement('div');
+                overlay.style.cssText = 'position:fixed;inset:0;z-index:100020;background:rgba(0,0,0,0.55);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;';
+
+                const card = document.createElement('div');
+                card.style.cssText = 'background:var(--secondary-bg,#fff);color:var(--text-primary,#1a1a1a);border:1px solid var(--border-color,rgba(128,128,128,0.2));border-radius:22px;padding:22px;width:min(92vw,400px);max-height:86vh;overflow-y:auto;box-shadow:0 24px 80px rgba(0,0,0,0.45);font-family:var(--font-family,sans-serif);';
+
+                const titleEl = document.createElement('div');
+                titleEl.style.cssText = 'font-size:16px;font-weight:700;margin-bottom:14px;color:var(--text-primary,#1a1a1a);';
+                titleEl.textContent = options.title || '编辑内容';
+                card.appendChild(titleEl);
+
+                const fieldsSpec = isMulti
+                    ? options.fields
+                    : [{
+                        key: 'value',
+                        label: options.label || '',
+                        defaultValue: options.defaultValue != null ? options.defaultValue : '',
+                        placeholder: options.placeholder || '',
+                        multiline: !!options.multiline,
+                        rows: options.rows || 4
+                    }];
+
+                const inputsMap = {};
+                let firstInput = null;
+
+                fieldsSpec.forEach((f, idx) => {
+                    const wrap = document.createElement('div');
+                    wrap.style.cssText = idx < fieldsSpec.length - 1 ? 'margin-bottom:12px;' : 'margin-bottom:4px;';
+
+                    if (f.label) {
+                        const lbl = document.createElement('label');
+                        lbl.style.cssText = 'display:block;font-size:12px;font-weight:600;color:var(--text-secondary,#7a7a7a);margin-bottom:6px;';
+                        lbl.textContent = f.label;
+                        wrap.appendChild(lbl);
+                    }
+
+                    const inp = f.multiline ? document.createElement('textarea') : document.createElement('input');
+                    if (!f.multiline) inp.type = 'text';
+                    else inp.rows = f.rows || 4;
+                    inp.placeholder = f.placeholder || '';
+                    inp.value = f.defaultValue != null ? String(f.defaultValue) : '';
+                    inp.style.cssText = 'width:100%;box-sizing:border-box;padding:11px 13px;border:1.5px solid var(--border-color,rgba(128,128,128,0.25));border-radius:12px;background:var(--primary-bg,#f6f6f6);color:var(--text-primary,#1a1a1a);font-size:14px;font-family:var(--font-family,sans-serif);line-height:1.5;outline:none;transition:border-color 0.18s;' + (f.multiline ? 'resize:vertical;min-height:84px;max-height:42vh;' : '');
+                    inp.addEventListener('focus', () => { inp.style.borderColor = 'var(--accent-color,#c5a47e)'; });
+                    inp.addEventListener('blur', () => { inp.style.borderColor = 'var(--border-color,rgba(128,128,128,0.25))'; });
+
+                    wrap.appendChild(inp);
+                    card.appendChild(wrap);
+                    inputsMap[f.key || ('field_' + idx)] = inp;
+                    if (!firstInput) firstInput = inp;
+                });
+
+                const extraContainer = document.createElement('div');
+                card.appendChild(extraContainer);
+                if (typeof options.onMount === 'function') {
+                    try { options.onMount(extraContainer, inputsMap); } catch (e) {}
+                }
+
+                const btnRow = document.createElement('div');
+                btnRow.style.cssText = 'display:flex;gap:10px;margin-top:16px;';
+
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.setAttribute('data-close', '1');
+                cancelBtn.textContent = options.cancelText || '取消';
+                cancelBtn.style.cssText = 'flex:1;padding:10px 14px;border-radius:12px;border:1px solid var(--border-color,rgba(128,128,128,0.25));background:var(--primary-bg,#f0f0f0);color:var(--text-primary,#1a1a1a);font-size:13.5px;font-weight:600;cursor:pointer;font-family:var(--font-family,sans-serif);';
+
+                const confirmBtn = document.createElement('button');
+                confirmBtn.type = 'button';
+                confirmBtn.textContent = options.confirmText || '保存';
+                confirmBtn.style.cssText = 'flex:1;padding:10px 14px;border-radius:12px;border:none;background:var(--accent-color,#c5a47e);color:#fff;font-size:13.5px;font-weight:600;cursor:pointer;font-family:var(--font-family,sans-serif);';
+
+                btnRow.appendChild(cancelBtn);
+                btnRow.appendChild(confirmBtn);
+                card.appendChild(btnRow);
+                overlay.appendChild(card);
+                document.body.appendChild(overlay);
+
+                let settled = false;
+                function finish(val) {
+                    if (settled) return;
+                    settled = true;
+                    document.removeEventListener('keydown', onKeyDown);
+                    try { overlay.remove(); } catch (e) {}
+                    resolve(val);
+                }
+
+                function submit() {
+                    if (isMulti) {
+                        const out = {};
+                        Object.keys(inputsMap).forEach((k) => {
+                            out[k] = inputsMap[k].value;
+                        });
+                        if (typeof options.validate === 'function') {
+                            const errMsg = options.validate(out);
+                            if (errMsg) {
+                                if (typeof showNotification === 'function') showNotification(errMsg, 'warning');
+                                if (firstInput) firstInput.focus();
+                                return;
+                            }
+                        }
+                        finish(out);
+                    } else {
+                        const inp = inputsMap.value;
+                        const val = inp ? inp.value : '';
+                        if (!options.allowEmpty && !val.trim()) {
+                            if (typeof showNotification === 'function') showNotification('内容不能为空', 'warning');
+                            if (inp) inp.focus();
+                            return;
+                        }
+                        finish(val);
+                    }
+                }
+
+                function onKeyDown(e) {
+                    if (e.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Escape') {
+                        e.preventDefault();
+                        finish(null);
+                    } else if (e.key === 'Enter') {
+                        const active = document.activeElement;
+                        if (active && active.tagName === 'TEXTAREA') {
+                            if (e.ctrlKey || e.metaKey) {
+                                e.preventDefault();
+                                submit();
+                            }
+                        } else if (!active || active.tagName === 'INPUT') {
+                            e.preventDefault();
+                            submit();
+                        }
+                    }
+                }
+
+                cancelBtn.addEventListener('click', () => finish(null));
+                confirmBtn.addEventListener('click', submit);
+                overlay.addEventListener('click', (e) => {
+                    if (e.target === overlay) finish(null);
+                });
+                document.addEventListener('keydown', onKeyDown);
+
+                setTimeout(() => {
+                    if (!firstInput || !firstInput.isConnected) return;
+                    firstInput.focus();
+                    try {
+                        const len = firstInput.value.length;
+                        firstInput.setSelectionRange(len, len);
+                    } catch (e) {}
+                    if (firstInput.tagName === 'TEXTAREA') {
+                        firstInput.scrollTop = firstInput.scrollHeight;
+                    }
+                }, 30);
+            });
+        };
+
         window._addCallEvent = (icon, label, detail, extra) => {
             const opts = (extra && typeof extra === 'object') ? extra : {};
             const resolvedIcon = icon || 'fa-video';

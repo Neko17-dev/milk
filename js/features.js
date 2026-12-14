@@ -1432,20 +1432,106 @@ window.renderAnnStatusPool = function() {
         listEl.innerHTML = '<div style="font-size:12px;color:var(--text-secondary);text-align:center;padding:10px 0;opacity:0.6;">暂无条目，添加后将随机抽取</div>';
         return;
     }
+    var esc = function(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function(ch) {
+            return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
+        });
+    };
     pool.forEach(function(item, idx) {
         var row = document.createElement('div');
         row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:9px 12px;background:linear-gradient(135deg,rgba(var(--accent-color-rgb),0.05),rgba(var(--accent-color-rgb),0.02));border-radius:12px;border:1px solid rgba(var(--accent-color-rgb),0.15);font-size:13px;transition:box-shadow 0.2s;';
         var iconHtml = item.iconImg
-            ? '<img src="' + item.iconImg + '" style="width:26px;height:26px;border-radius:50%;object-fit:cover;flex-shrink:0;">'
-            : '<span style="font-size:18px;min-width:26px;text-align:center;flex-shrink:0;">' + (item.icon || '✦') + '</span>';
+            ? '<img src="' + esc(item.iconImg) + '" style="width:26px;height:26px;border-radius:50%;object-fit:cover;flex-shrink:0;">'
+            : '<span style="font-size:18px;min-width:26px;text-align:center;flex-shrink:0;">' + esc(item.icon || '✦') + '</span>';
         row.innerHTML = iconHtml
             + '<div style="flex:1;min-width:0;">'
-            + '<div style="color:var(--text-primary);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + (item.status || '—') + '</div>'
-            + (item.label ? '<div style="color:var(--accent-color);font-size:10px;letter-spacing:1.5px;margin-top:2px;opacity:0.8;">' + item.label + '</div>' : '')
+            + '<div style="color:var(--text-primary);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(item.status || '—') + '</div>'
+            + (item.label ? '<div style="color:var(--accent-color);font-size:10px;letter-spacing:1.5px;margin-top:2px;opacity:0.8;">' + esc(item.label) + '</div>' : '')
             + '</div>'
-            + '<button onclick="removeAnnStatusPoolItem(' + idx + ')" style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-size:14px;padding:3px 5px;border-radius:6px;opacity:0.6;transition:opacity 0.2s;" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=0.6">✕</button>';
+            + '<button onclick="editAnnStatusPoolItem(' + idx + ')" title="编辑" style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-size:12px;padding:4px 6px;border-radius:6px;opacity:0.7;transition:opacity 0.2s;" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=0.7"><i class="fas fa-pen"></i></button>'
+            + '<button onclick="removeAnnStatusPoolItem(' + idx + ')" title="删除" style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-size:14px;padding:3px 5px;border-radius:6px;opacity:0.6;transition:opacity 0.2s;" onmouseover="this.style.opacity=1" onmouseout="this.style.opacity=0.6">✕</button>';
         listEl.appendChild(row);
     });
+};
+
+window.editAnnStatusPoolItem = async function(idx) {
+    var pool = [];
+    try { pool = JSON.parse(localStorage.getItem('dg_status_pool') || '[]'); } catch(e2) {}
+    var item = pool[idx];
+    if (!item) return;
+    var pendingImg = item.iconImg || '';
+    var res = await window.showInputModal({
+        title: '编辑状态随机库条目',
+        fields: [
+            { key: 'status', label: '状态文案', defaultValue: item.status || '', placeholder: '如：在想你' },
+            { key: 'label', label: '英文标签', defaultValue: item.label || '', placeholder: '如：MISSING YOU' },
+            { key: 'icon', label: '图标 Emoji（留空则使用默认或图片）', defaultValue: pendingImg ? '' : (item.icon || '✦'), placeholder: '如：✦' }
+        ],
+        validate: function(v) {
+            if (!v.status.trim() && !v.label.trim()) return '请至少填写状态文案或英文标签';
+            return null;
+        },
+        onMount: function(extra) {
+            var wrap = document.createElement('div');
+            wrap.style.cssText = 'display:flex;align-items:center;gap:8px;margin-top:10px;';
+            var preview = document.createElement('img');
+            preview.style.cssText = 'width:28px;height:28px;border-radius:50%;object-fit:cover;border:1px solid var(--border-color);' + (pendingImg ? '' : 'display:none;');
+            if (pendingImg) preview.src = pendingImg;
+
+            var upBtn = document.createElement('button');
+            upBtn.type = 'button';
+            upBtn.textContent = pendingImg ? '更换图片图标' : '上传图片图标';
+            upBtn.style.cssText = 'padding:6px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--primary-bg);color:var(--text-primary);font-size:12px;cursor:pointer;';
+
+            var clrBtn = document.createElement('button');
+            clrBtn.type = 'button';
+            clrBtn.textContent = '清除图片';
+            clrBtn.style.cssText = 'padding:6px 10px;border-radius:8px;border:1px solid var(--border-color);background:transparent;color:var(--text-secondary);font-size:12px;cursor:pointer;' + (pendingImg ? '' : 'display:none;');
+
+            var fileInp = document.createElement('input');
+            fileInp.type = 'file';
+            fileInp.accept = 'image/*';
+            fileInp.style.display = 'none';
+            fileInp.addEventListener('change', function(ev) {
+                var f = ev.target.files && ev.target.files[0];
+                if (!f) return;
+                var reader = new FileReader();
+                reader.onload = function(r) {
+                    pendingImg = r.target.result;
+                    preview.src = pendingImg;
+                    preview.style.display = '';
+                    clrBtn.style.display = '';
+                    upBtn.textContent = '更换图片图标';
+                };
+                reader.readAsDataURL(f);
+            });
+            upBtn.addEventListener('click', function() { fileInp.click(); });
+            clrBtn.addEventListener('click', function() {
+                pendingImg = '';
+                preview.src = '';
+                preview.style.display = 'none';
+                clrBtn.style.display = 'none';
+                upBtn.textContent = '上传图片图标';
+            });
+
+            wrap.appendChild(preview);
+            wrap.appendChild(upBtn);
+            wrap.appendChild(clrBtn);
+            wrap.appendChild(fileInp);
+            extra.appendChild(wrap);
+        }
+    });
+    if (!res) return;
+    var updated = {
+        status: res.status.trim(),
+        label: res.label.trim(),
+        icon: res.icon.trim() || '✦'
+    };
+    if (pendingImg) updated.iconImg = pendingImg;
+    pool[idx] = updated;
+    localStorage.setItem('dg_status_pool', JSON.stringify(pool));
+    renderAnnStatusPool();
+    if (typeof showNotification === 'function') showNotification('✓ 已更新状态条目', 'success');
 };
 
 window.addAnnStatusPoolItem = function() {
