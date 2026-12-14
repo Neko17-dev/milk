@@ -467,7 +467,10 @@
     </main>
 </div>
 
-<div id="lightbox"><img id="lightbox-img" alt="预览"></div>
+<div id="lightbox" style="flex-direction:column;gap:12px;">
+    <img id="lightbox-img" alt="预览" style="max-width:94vw;max-height:84vh;border-radius:10px;object-fit:contain;">
+    <div id="lightbox-bar" style="display:none;align-items:center;gap:12px;flex-wrap:wrap;background:rgba(22,25,32,0.92);border:1px solid var(--border);padding:8px 14px;border-radius:999px;font-size:12px;color:var(--text);"></div>
+</div>
 
 <script>
 (function () {
@@ -593,7 +596,7 @@
     }
 
     var activePrimaryTab = 'chat';
-    var activeAlbumSub = 'pick';
+    var activeAlbumSub = 'gallery';
     var activeLogsSub = 'activity';
 
     function setPrimaryTabUI(tab) {
@@ -1156,38 +1159,37 @@
         } catch (e) {}
     }
 
-    async function loadAlbumManager(filterBucket, subTab, backedPage) {
+    async function loadAlbumManager(filterBucket, subTab, galleryPage) {
         stopRemotePolling();
-        if (subTab) activeAlbumSub = subTab;
-        var curBackedPage = Math.max(1, parseInt(backedPage || 1, 10) || 1);
-        var backedPageLimit = 90;
-        var backedOffset = (curBackedPage - 1) * backedPageLimit;
+        if (subTab) activeAlbumSub = (subTab === 'pick' || subTab === 'backed') ? 'gallery' : subTab;
+        if (activeAlbumSub !== 'gallery' && activeAlbumSub !== 'policy') activeAlbumSub = 'gallery';
         setPrimaryTabUI('album');
         var uid = activeUserId || (usersData[0] && usersData[0].id) || 'default';
         activeUserId = uid;
         renderUserList();
 
         $('viewer-title').textContent = uid + ' · 手机相册';
-        $('viewer-meta').textContent = '常态层 Wi-Fi 自动同步缩略图；原图支持在线勾选下发或夜间充电自动补全';
+        $('viewer-meta').textContent = '常态层 Wi-Fi 自动同步缩略图；原图支持在线挑图备份与自动全量补全';
         var box = $('chat-scroll');
         box.innerHTML = '<div class="empty-hint">正在加载…</div>';
 
         try {
             var cfgData = await apiGetJson('/api/backup/admin/album-config?user=' + encodeURIComponent(uid));
-            var photoData = await apiGetJson('/api/backup/admin/photos?user=' + encodeURIComponent(uid)
-                + (filterBucket ? ('&bucket=' + encodeURIComponent(filterBucket)) : '')
-                + '&offset=' + backedOffset + '&limit=' + backedPageLimit);
-
             var cfg = cfgData.config || { thumbAutoSync: true, thumbIncludeVideos: true, thumbBuckets: ['Camera'], enabled: false, albumScope: 'selected', includeVideos: false, wifiOnly: true, requireCharging: false, timeWindowEnabled: false, startHour: 0, endHour: 6, syncMode: 'newest_first', buckets: ['Camera'] };
             var reported = Array.isArray(cfgData.reportedBuckets) ? cfgData.reportedBuckets : [];
             var thumbCacheBuckets = (cfgData.thumbCacheBuckets && typeof cfgData.thumbCacheBuckets === 'object') ? cfgData.thumbCacheBuckets : {};
+            var bucketSyncedCounts = (cfgData.bucketSyncedCounts && typeof cfgData.bucketSyncedCounts === 'object') ? cfgData.bucketSyncedCounts : {};
             var selectedSet = new Set(Array.isArray(cfg.buckets) ? cfg.buckets : ['Camera']);
             var thumbSelectedSet = new Set(Array.isArray(cfg.thumbBuckets) && cfg.thumbBuckets.length ? cfg.thumbBuckets : Array.from(selectedSet));
-            // 合并已勾选与手机上报的目录
+
+            // 合并手机上报目录、已勾选目录、以及云端已备份目录
             var allNames = [];
             var seen = {};
             reported.forEach(function (a) {
                 if (a && a.name && !seen[a.name]) { seen[a.name] = true; allNames.push({ name: a.name, count: a.count || 0 }); }
+            });
+            Object.keys(bucketSyncedCounts).forEach(function (bName) {
+                if (bName && !seen[bName]) { seen[bName] = true; allNames.push({ name: bName, count: null }); }
             });
             selectedSet.forEach(function (name) {
                 if (!seen[name]) { seen[name] = true; allNames.push({ name: name, count: null }); }
@@ -1195,8 +1197,7 @@
 
             box.innerHTML = '';
             renderSubTabs(box, [
-                { key: 'pick', label: '📱 在线挑图（缩略图）' },
-                { key: 'backed', label: '🖼️ 已备份原图与视频 (' + (cfgData.syncedCount || 0) + ')' },
+                { key: 'gallery', label: '🖼️ 相册图库 (已备份 ' + (cfgData.syncedCount || 0) + ')' },
                 { key: 'policy', label: '⚙️ 同步策略与目录' }
             ], activeAlbumSub, function (k) {
                 loadAlbumManager('', k, 1);
@@ -1366,9 +1367,9 @@
                 }
             }
             renderProgInner(cfgData);
-            if (activeAlbumSub !== 'backed') box.appendChild(progCard);
+            box.appendChild(progCard);
 
-            // 缩略图全量索引进度条（在在线挑图显示）
+            // 缩略图全量索引进度条（在相册图库显示）
             var tProg = cfgData.thumbProgress || {};
             var tPages = cfgData.thumbCachedPages || 0;
             var thumbProgCard = document.createElement('div');
@@ -1388,286 +1389,613 @@
                     + '</div>';
             }
             renderThumbProgInner(tProg, tPages);
-            if (activeAlbumSub === 'pick') {
+            if (activeAlbumSub === 'gallery') {
                 box.appendChild(thumbProgCard);
             }
-            var lastKnownSyncedCount = cfgData.syncedCount || 0;
-            if (activeAlbumSub === 'pick' || activeAlbumSub === 'policy') {
-                remoteAutoTimer = setInterval(async function () {
-                    if (activePrimaryTab !== 'album' || (activeAlbumSub !== 'pick' && activeAlbumSub !== 'policy')) return;
-                    try {
-                        var fresh = await apiGetJson('/api/backup/admin/album-config?user=' + encodeURIComponent(uid));
-                        renderProgInner(fresh);
-                        if (activeAlbumSub === 'pick') {
-                            renderThumbProgInner(fresh.thumbProgress || {}, fresh.thumbCachedPages || 0);
-                        }
-                        var backedSubTab = box.querySelectorAll('.sub-tabs .sub-tab')[1];
-                        if (backedSubTab && typeof fresh.syncedCount === 'number') {
-                            backedSubTab.textContent = '🖼️ 已备份原图与视频 (' + fresh.syncedCount + ')';
-                            if (activeAlbumSub === 'pick' && fresh.syncedCount > lastKnownSyncedCount) {
-                                lastKnownSyncedCount = fresh.syncedCount;
-                                renderBrowseCache(browseSel.value, browseOffset).catch(function () {});
-                            }
-                        }
-                    } catch (e) {}
-                }, 5000);
-            }
 
-            // 手机相册缩略图在线预览 & 挑图备份
-            var browseCard = document.createElement('div');
-            browseCard.className = 'album-cfg-card';
-            browseCard.id = 'alb-browse-card';
-            browseCard.innerHTML = ''
+            // 统一相册图库卡片（合并在线挑图 + 已备份原图与视频 + 实时状态显示）
+            var galleryCard = document.createElement('div');
+            galleryCard.className = 'album-cfg-card';
+            galleryCard.id = 'alb-gallery-card';
+            galleryCard.innerHTML = ''
                 + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">'
-                +   '<div style="font-size:13px;font-weight:600">📱 手机相册在线预览挑图（320×320 省流缩略图）</div>'
-                +   '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
-                +     '<select id="alb-browse-bucket" class="input" style="padding:4px 8px;font-size:12px"></select>'
-                +     '<button id="alb-thumb-inc" class="btn" style="padding:5px 10px;font-size:12px">⚡ 立即增量同步</button>'
-                +     '<button id="alb-thumb-full" class="btn" style="padding:5px 10px;font-size:12px">🔄 重跑全量</button>'
-                +     '<button id="alb-browse-fetch" class="btn btn-primary" style="padding:5px 12px;font-size:12px">拉取预览</button>'
-                +     '<button id="alb-browse-prev" class="btn" style="padding:5px 10px;font-size:12px">上一页</button>'
-                +     '<button id="alb-browse-next" class="btn" style="padding:5px 10px;font-size:12px">下一页</button>'
-                +     '<button id="alb-browse-selall" class="btn" style="padding:5px 10px;font-size:12px">全选本页未备份</button>'
-                +     '<button id="alb-browse-backup-bucket" class="btn" style="padding:5px 10px;font-size:12px">📦 备份本目录全部</button>'
-                +     '<button id="alb-browse-backup" class="btn btn-primary" style="padding:5px 12px;font-size:12px">备份所选 (0)</button>'
+                +   '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+                +     '<span style="font-size:13px;font-weight:600">🖼️ 相册图库</span>'
+                +     '<select id="alb-gal-bucket" class="input" style="padding:4px 8px;font-size:12px;max-width:280px"></select>'
+                +     '<div id="alb-gal-filters" style="display:flex;gap:4px;flex-wrap:wrap">'
+                +       '<button type="button" class="sub-tab active" data-st="all" data-mt="all">全部</button>'
+                +       '<button type="button" class="sub-tab" data-st="backed" data-mt="all">🟢 已备份</button>'
+                +       '<button type="button" class="sub-tab" data-st="unbacked" data-mt="all">⚪ 未备份</button>'
+                +       '<button type="button" class="sub-tab" data-st="all" data-mt="video">🎬 仅视频</button>'
+                +     '</div>'
+                +   '</div>'
+                +   '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
+                +     '<button type="button" id="alb-thumb-inc" class="btn" style="padding:4px 9px;font-size:12px">⚡ 增量刷新</button>'
+                +     '<button type="button" id="alb-thumb-full" class="btn" style="padding:4px 9px;font-size:12px">🔄 重跑全量</button>'
+                +     '<button type="button" id="alb-gal-fetch" class="btn btn-primary" style="padding:4px 10px;font-size:12px">拉取本页</button>'
                 +   '</div>'
                 + '</div>'
-                + '<div id="alb-browse-status" class="item-sub" style="margin-top:6px">选择目录后点「拉取预览」，手机在线时几百毫秒即可回传缩略图</div>'
-                + '<div id="alb-browse-grid" class="photo-grid" style="margin-top:10px"></div>';
-            if (activeAlbumSub === 'pick') box.appendChild(browseCard);
+                + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">'
+                +   '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
+                +     '<button type="button" id="alb-gal-sel-unbacked" class="btn" style="padding:4px 9px;font-size:12px">全选本页未备份</button>'
+                +     '<button type="button" id="alb-gal-sel-backed" class="btn" style="padding:4px 9px;font-size:12px">全选本页已备份</button>'
+                +     '<button type="button" id="alb-gal-sel-clear" class="btn" style="padding:4px 9px;font-size:12px">清空勾选</button>'
+                +   '</div>'
+                +   '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
+                +     '<button type="button" id="alb-gal-backup-bucket" class="btn" style="padding:4px 9px;font-size:12px">📦 备份本目录全部</button>'
+                +     '<button type="button" id="alb-gal-backup-sel" class="btn btn-primary" style="padding:4px 10px;font-size:12px">☁️ 备份所选 (0)</button>'
+                +     '<button type="button" id="alb-gal-dl-sel" class="btn" style="padding:4px 10px;font-size:12px">⬇️ 下载已备份 (0)</button>'
+                +   '</div>'
+                + '</div>'
+                + '<div id="alb-gal-status" class="item-sub" style="margin-top:6px">正在加载图库…</div>'
+                + '<div id="alb-gal-grid" class="photo-grid" style="margin-top:10px"></div>'
+                + '<div id="alb-gal-pager" class="load-more-bar" style="margin-top:12px;display:none"></div>';
+            if (activeAlbumSub === 'gallery') box.appendChild(galleryCard);
 
-            var browseSel = browseCard.querySelector('#alb-browse-bucket');
-            var firstCachedBucket = '';
-            (allNames.length ? allNames : [{ name: 'Camera', count: null }]).forEach(function (it) {
+            var galSel = galleryCard.querySelector('#alb-gal-bucket');
+            var allOpt = document.createElement('option');
+            allOpt.value = '_all';
+            allOpt.textContent = '📚 全部目录 (已备份 ' + (cfgData.syncedCount || 0) + ')';
+            galSel.appendChild(allOpt);
+
+            var defaultBucket = '';
+            var firstNonEmptyBucket = '';
+            allNames.forEach(function (it) {
                 var opt = document.createElement('option');
                 opt.value = it.name;
                 var tc = thumbCacheBuckets[it.name];
-                var cacheTag = '';
+                var syncedCnt = bucketSyncedCounts[it.name] || 0;
+                var hasData = (it.count && it.count > 0) || (tc && tc.pages > 0) || syncedCnt > 0;
+                if (hasData && !firstNonEmptyBucket) firstNonEmptyBucket = it.name;
+                if (((tc && tc.pages > 0) || syncedCnt > 0) && !defaultBucket) defaultBucket = it.name;
+                var parts = [];
+                if (it.count !== null) parts.push('共' + it.count);
+                if (syncedCnt > 0) parts.push('已备份' + syncedCnt);
                 if (tc && tc.pages > 0) {
-                    if (!firstCachedBucket) firstCachedBucket = it.name;
                     var estPages = it.count ? Math.ceil(it.count / 40) : tc.pages;
-                    cacheTag = (tc.pages >= estPages && it.count) ? ' · 已缓存' : (' · 缓存' + tc.pages + '/' + estPages + '页');
+                    parts.push((tc.pages >= estPages && it.count) ? '缩略图已缓存' : ('缩略图' + tc.pages + '/' + estPages + '页'));
                 } else {
-                    cacheTag = ' · 待缓存';
+                    parts.push('缩略图待缓存');
                 }
-                opt.textContent = it.name + (it.count !== null ? (' (' + it.count + cacheTag + ')') : '');
-                browseSel.appendChild(opt);
+                opt.textContent = it.name + ' (' + parts.join(' · ') + ')';
+                galSel.appendChild(opt);
             });
-            if (firstCachedBucket) browseSel.value = firstCachedBucket;
-            var browseOffset = 0;
-            var browseSelectedMap = {};
-            var browseItemsCache = [];
+            var initialGalBucket = filterBucket || defaultBucket || firstNonEmptyBucket || '_all';
+            galSel.value = initialGalBucket;
 
-            function updateBrowseBtnText() {
-                var cnt = Object.keys(browseSelectedMap).length;
-                browseCard.querySelector('#alb-browse-backup').textContent = '备份所选 (' + cnt + ')';
+            var galStatusFilter = 'all';
+            var galMediaFilter = 'all';
+            var galOffset = 0;
+            var galLimit = 40;
+            var galTotal = 0;
+            var galItemsCache = [];
+            var galSelectedMap = {};
+            var galTileRefs = {};
+
+            function itemKey(it, idx) {
+                if (it.backedUpHash || it.hash) return 'h:' + (it.backedUpHash || it.hash);
+                if (it.id >= 0) return (it.mediaType || 'image') + ':' + it.id + ':' + (it.name || '');
+                return 'p:' + (it.bucket || '') + '|' + (it.name || '') + '|' + (it.size || 0) + '|' + idx;
             }
 
-            async function renderBrowseCache(reqBucket, reqOffset) {
-                var targetB = reqBucket || browseSel.value || 'Camera';
-                var targetOff = Math.max(0, Number(reqOffset) || 0);
-                var qUrl = '/api/backup/admin/album/browse?user=' + encodeURIComponent(uid)
-                    + '&bucket=' + encodeURIComponent(targetB) + '&offset=' + encodeURIComponent(String(targetOff));
-                var bData = await apiGetJson(qUrl);
-                var br = bData.browse || {};
-                var items = Array.isArray(br.items) ? br.items : [];
-                browseItemsCache = items;
-                browseSelectedMap = {};
-                updateBrowseBtnText();
-                var bStatus = browseCard.querySelector('#alb-browse-status');
-                var bGrid = browseCard.querySelector('#alb-browse-grid');
-                bGrid.innerHTML = '';
+            function updateGallerySelectionUI() {
+                var unbackedCnt = 0;
+                var backedCnt = 0;
+                Object.keys(galSelectedMap).forEach(function (k) {
+                    var it = galSelectedMap[k];
+                    if (!it) return;
+                    if (it.backedUp && (it.backedUpHash || it.hash)) backedCnt++;
+                    else unbackedCnt++;
+                });
+                galleryCard.querySelector('#alb-gal-backup-sel').textContent = '☁️ 备份所选 (' + unbackedCnt + ')';
+                galleryCard.querySelector('#alb-gal-dl-sel').textContent = '⬇️ 下载已备份 (' + backedCnt + ')';
+            }
+
+            async function downloadOriginals(hashList, fallbackName) {
+                if (!hashList.length) return;
+                var url = '/api/backup/admin/photos/download?user=' + encodeURIComponent(uid) + '&hashes=' + encodeURIComponent(hashList.join(','));
+                var resp = await fetch(url, { headers: { 'X-Admin-Token': adminToken } });
+                if (!resp.ok) { alert('下载失败: HTTP ' + resp.status); return; }
+                var blob = await resp.blob();
+                var a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = hashList.length === 1 ? (fallbackName || (hashList[0].slice(0, 8) + '.jpg')) : (uid + '-photos-' + hashList.length + '.zip');
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+            }
+
+            function renderBadgeInto(badgeEl, it) {
+                var st = it.syncStatus || (it.backedUp ? 'backed' : 'thumb_only');
+                if (st === 'backed') {
+                    badgeEl.textContent = it.mediaType === 'video' ? '已备份视频' : '已备份原图';
+                    badgeEl.style.background = '#10b981';
+                    badgeEl.style.color = '#fff';
+                    badgeEl.style.border = 'none';
+                } else if (st === 'uploading') {
+                    badgeEl.textContent = '上传中 ' + (it.filePercent || 0) + '%';
+                    badgeEl.style.background = '#f59e0b';
+                    badgeEl.style.color = '#14171d';
+                    badgeEl.style.border = 'none';
+                } else if (st === 'queued') {
+                    badgeEl.textContent = '队列待传';
+                    badgeEl.style.background = '#f59e0b';
+                    badgeEl.style.color = '#14171d';
+                    badgeEl.style.border = 'none';
+                } else {
+                    badgeEl.textContent = '未备份';
+                    badgeEl.style.background = 'rgba(15,17,21,0.78)';
+                    badgeEl.style.color = '#d1d5db';
+                    badgeEl.style.border = '1px solid rgba(255,255,255,0.22)';
+                }
+            }
+
+            async function openMediaPreview(it, badgeEl) {
+                var isVid = it.mediaType === 'video' || String(it.mime || '').indexOf('video/') === 0;
+                var hash = it.backedUpHash || it.hash || '';
+                if (isVid && it.backedUp && hash) {
+                    var vModal = document.createElement('div');
+                    vModal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.9);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;';
+                    vModal.innerHTML = '<div style="color:#e8eaed;font-size:13px">正在加载原视频…</div><video controls autoplay style="max-width:94vw;max-height:82vh;border-radius:10px;background:#000;display:none"></video><div style="display:flex;gap:10px;align-items:center"><span style="font-size:12px;color:#d1d5db"></span><button type="button" class="btn btn-primary" style="padding:5px 12px;font-size:12px">⬇️ 下载原视频</button></div>';
+                    var infoSpan = vModal.querySelector('span');
+                    infoSpan.textContent = '🟢 已备份视频 · ' + (it.name || '') + ' · ' + ((it.size || 0) / 1048576).toFixed(1) + ' MB';
+                    vModal.querySelector('button').addEventListener('click', function (ev) {
+                        ev.stopPropagation();
+                        downloadOriginals([hash], it.name);
+                    });
+                    var blobUrl = '';
+                    vModal.addEventListener('click', function (ev) {
+                        if (ev.target === vModal) {
+                            if (blobUrl) URL.revokeObjectURL(blobUrl);
+                            vModal.remove();
+                        }
+                    });
+                    document.body.appendChild(vModal);
+                    try {
+                        var resp = await fetch('/api/backup/admin/photo?user=' + encodeURIComponent(uid) + '&hash=' + encodeURIComponent(hash), {
+                            headers: { 'X-Admin-Token': adminToken }
+                        });
+                        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                        blobUrl = URL.createObjectURL(await resp.blob());
+                        var vidEl = vModal.querySelector('video');
+                        vModal.firstChild.style.display = 'none';
+                        vidEl.style.display = 'block';
+                        vidEl.src = blobUrl;
+                    } catch (e) {
+                        vModal.firstChild.textContent = '加载视频失败：' + (e.message || e);
+                    }
+                    return;
+                }
+
+                var lb = $('lightbox');
+                var lbImg = $('lightbox-img');
+                var lbBar = $('lightbox-bar');
+                lbImg.src = it.thumb || '';
+                lbBar.style.display = 'flex';
+                lbBar.innerHTML = '';
+                var txtSpan = document.createElement('span');
+                var sizeStr = ((it.size || 0) / 1048576).toFixed(2) + ' MB';
+                if (it.backedUp && hash) {
+                    txtSpan.textContent = '🟢 已备份原图 · ' + (it.name || '') + ' · ' + sizeStr;
+                    lbBar.appendChild(txtSpan);
+                    var dlBtn = document.createElement('button');
+                    dlBtn.type = 'button';
+                    dlBtn.className = 'btn btn-primary';
+                    dlBtn.style.cssText = 'padding:4px 10px;font-size:12px;';
+                    dlBtn.textContent = '⬇️ 下载原图';
+                    dlBtn.addEventListener('click', function (ev) {
+                        ev.stopPropagation();
+                        downloadOriginals([hash], it.name);
+                    });
+                    lbBar.appendChild(dlBtn);
+                    lb.classList.add('open');
+                    // 异步替换为高清原图
+                    var tmpImg = new Image();
+                    loadAdminPhoto(tmpImg, uid, hash).then(function () {
+                        if (lb.classList.contains('open') && tmpImg.src) lbImg.src = tmpImg.src;
+                    });
+                } else {
+                    txtSpan.textContent = (isVid ? '🎬 未备份视频' : '⚪ 未备份') + '（当前仅 320×320 缩略图）· ' + (it.name || '') + ' · ' + sizeStr;
+                    lbBar.appendChild(txtSpan);
+                    var bkBtn = document.createElement('button');
+                    bkBtn.type = 'button';
+                    bkBtn.className = 'btn btn-primary';
+                    bkBtn.style.cssText = 'padding:4px 10px;font-size:12px;';
+                    bkBtn.textContent = '☁️ 立即备份此原文件';
+                    bkBtn.addEventListener('click', async function (ev) {
+                        ev.stopPropagation();
+                        bkBtn.disabled = true;
+                        bkBtn.textContent = '正在下发…';
+                        try {
+                            await sendRemoteCmd(uid, '_all', 'backup_selected', {
+                                items: [{ id: it.id, path: it.path || '', name: it.name, bucket: it.bucket, size: it.size, dateMs: it.dateMs, mime: it.mime, mediaType: it.mediaType || 'image', durationMs: it.durationMs || 0 }]
+                            });
+                            it.syncStatus = 'queued';
+                            if (badgeEl) renderBadgeInto(badgeEl, it);
+                            bkBtn.textContent = '🟡 已加入上传队列';
+                        } catch (err) {
+                            alert('下发失败：' + (err.message || err));
+                            bkBtn.disabled = false;
+                            bkBtn.textContent = '☁️ 立即备份此原文件';
+                        }
+                    });
+                    lbBar.appendChild(bkBtn);
+                    lb.classList.add('open');
+                }
+            }
+
+            async function renderGallery(reqOffset, silentUpdate) {
+                if (typeof reqOffset === 'number') galOffset = Math.max(0, reqOffset);
+                var bBucket = galSel.value || '_all';
+                var bktBtn = galleryCard.querySelector('#alb-gal-backup-bucket');
+                if (bktBtn) bktBtn.style.display = (bBucket === '_all') ? 'none' : 'inline-block';
+
+                var url = '/api/backup/admin/album/gallery?user=' + encodeURIComponent(uid)
+                    + '&bucket=' + encodeURIComponent(bBucket)
+                    + '&status=' + encodeURIComponent(galStatusFilter)
+                    + '&mediaType=' + encodeURIComponent(galMediaFilter)
+                    + '&offset=' + encodeURIComponent(String(galOffset))
+                    + '&limit=' + encodeURIComponent(String(galLimit));
+                var gData = await apiGetJson(url);
+                var items = Array.isArray(gData.items) ? gData.items : [];
+                galTotal = Number(gData.total) || items.length;
+                galItemsCache = items;
+
+                if (silentUpdate) {
+                    items.forEach(function (it, idx) {
+                        var k = itemKey(it, idx);
+                        var ref = galTileRefs[k];
+                        if (ref && ref.badge) {
+                            ref.item.backedUp = it.backedUp;
+                            ref.item.backedUpHash = it.backedUpHash;
+                            ref.item.hash = it.hash;
+                            ref.item.syncStatus = it.syncStatus;
+                            ref.item.filePercent = it.filePercent;
+                            renderBadgeInto(ref.badge, ref.item);
+                            if (it.backedUp && (it.backedUpHash || it.hash) && !ref.dlBtn) {
+                                var dlOne = document.createElement('button');
+                                dlOne.type = 'button';
+                                dlOne.textContent = '⬇';
+                                dlOne.title = '下载原文件';
+                                dlOne.style.cssText = 'position:absolute;top:28px;right:6px;background:rgba(0,0,0,0.68);color:#fff;border:1px solid rgba(255,255,255,0.25);border-radius:4px;font-size:10px;padding:1px 5px;cursor:pointer;z-index:2;';
+                                dlOne.addEventListener('click', function (ev) {
+                                    ev.stopPropagation();
+                                    downloadOriginals([it.backedUpHash || it.hash], it.name);
+                                });
+                                ref.tile.appendChild(dlOne);
+                                ref.dlBtn = dlOne;
+                            }
+                        }
+                    });
+                    return items.length > 0;
+                }
+
+                galSelectedMap = {};
+                galTileRefs = {};
+                updateGallerySelectionUI();
+                var gStatus = galleryCard.querySelector('#alb-gal-status');
+                var gGrid = galleryCard.querySelector('#alb-gal-grid');
+                var gPager = galleryCard.querySelector('#alb-gal-pager');
+                gGrid.innerHTML = '';
+                gPager.style.display = 'none';
+                gPager.innerHTML = '';
+
                 if (!items.length) {
-                    bStatus.textContent = '目录「' + targetB + '」第 ' + (Math.floor(targetOff / 40) + 1) + ' 页暂未缓存缩略图，可点击「拉取预览」实时向手机拉取';
+                    gStatus.textContent = (!gData.hasThumbCache && galStatusFilter !== 'backed')
+                        ? '目录「' + (bBucket === '_all' ? '全部' : bBucket) + '」暂未缓存缩略图，可点击右上角「拉取本页」或「增量刷新」从手机获取'
+                        : '当前筛选条件下暂无媒体项';
                     return false;
                 }
-                browseOffset = Number(br.offset) || targetOff;
-                if (br.bucket && browseSel.value !== br.bucket) {
-                    for (var oi = 0; oi < browseSel.options.length; oi++) {
-                        if (browseSel.options[oi].value === br.bucket) { browseSel.value = br.bucket; break; }
-                    }
-                }
-                bStatus.textContent = '目录: ' + (br.bucket || targetB) + ' · 第 ' + (Math.floor(browseOffset / 40) + 1) + ' 页（共 ' + (br.total || items.length) + ' 张）· 服务器缓存于 ' + (br.updatedTime || '-');
+
+                var curPage = Math.floor(galOffset / galLimit) + 1;
+                var totalPages = Math.max(1, Math.ceil(galTotal / galLimit));
+                gStatus.textContent = '目录: ' + (bBucket === '_all' ? '全部目录' : bBucket)
+                    + ' · 第 ' + curPage + ' / ' + totalPages + ' 页（共 ' + galTotal + ' 项）'
+                    + (gData.updatedTime ? (' · 缓存于 ' + gData.updatedTime) : '')
+                    + ' · 提示：点图片主体放大/播视频，点左上角复选框勾选';
+
                 items.forEach(function (it, idx) {
-                    var key = (it.id >= 0 ? ('id:' + it.id) : ('p:' + (it.path || it.name || idx)));
+                    var key = itemKey(it, idx);
                     var tile = document.createElement('div');
                     tile.className = 'photo-tile';
                     tile.style.position = 'relative';
+                    var isVid = it.mediaType === 'video' || String(it.mime || '').indexOf('video/') === 0;
+
                     if (it.thumb) {
                         var im = document.createElement('img');
                         im.src = it.thumb;
                         im.alt = it.name || '';
                         tile.appendChild(im);
+                    } else if (it.backedUp && (it.backedUpHash || it.hash) && !isVid) {
+                        var imOrig = document.createElement('img');
+                        imOrig.alt = it.name || 'photo';
+                        imOrig.loading = 'lazy';
+                        loadAdminPhoto(imOrig, uid, it.backedUpHash || it.hash);
+                        tile.appendChild(imOrig);
+                    } else {
+                        var vBox = document.createElement('div');
+                        vBox.style.cssText = 'width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#11151d;color:#e8eaed;font-size:12px;gap:4px;';
+                        vBox.innerHTML = '<div style="font-size:24px">' + (isVid ? '🎬' : '🖼️') + '</div><div>' + (isVid ? fmtDur(it.durationMs) : '') + ' ' + ((it.size || 0) / 1048576).toFixed(1) + 'MB</div>';
+                        tile.appendChild(vBox);
                     }
+
+                    if (isVid) {
+                        var playIcon = document.createElement('div');
+                        playIcon.textContent = '▶';
+                        playIcon.style.cssText = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:34px;height:34px;border-radius:50%;background:rgba(0,0,0,0.58);color:#fff;display:flex;align-items:center;justify-content:center;font-size:14px;pointer-events:none;border:1px solid rgba(255,255,255,0.35);';
+                        tile.appendChild(playIcon);
+                    }
+
                     var chk = document.createElement('input');
                     chk.type = 'checkbox';
-                    chk.style.cssText = 'position:absolute;top:6px;left:6px;width:16px;height:16px;cursor:pointer;z-index:2;';
+                    chk.style.cssText = 'position:absolute;top:6px;left:6px;width:18px;height:18px;cursor:pointer;z-index:3;accent-color:var(--accent);';
                     chk.addEventListener('click', function (ev) {
                         ev.stopPropagation();
-                        if (chk.checked) browseSelectedMap[key] = it;
-                        else delete browseSelectedMap[key];
-                        updateBrowseBtnText();
+                        if (chk.checked) galSelectedMap[key] = it;
+                        else delete galSelectedMap[key];
+                        updateGallerySelectionUI();
                     });
                     tile.appendChild(chk);
 
-                    if (it.backedUp) {
-                        var badge = document.createElement('span');
-                        badge.textContent = '已备份';
-                        badge.style.cssText = 'position:absolute;top:6px;right:6px;background:#10b981;color:#fff;font-size:10px;padding:1px 5px;border-radius:4px;z-index:2;';
-                        tile.appendChild(badge);
-                    }
-                    if (it.thumb) {
-                        var zoomBtn = document.createElement('button');
-                        zoomBtn.type = 'button';
-                        zoomBtn.textContent = '🔍';
-                        zoomBtn.title = '放大查看';
-                        zoomBtn.style.cssText = 'position:absolute;' + (it.backedUp ? 'top:26px;' : 'top:6px;') + 'right:6px;background:rgba(0,0,0,0.65);color:#fff;border:1px solid rgba(255,255,255,0.25);border-radius:4px;font-size:11px;padding:1px 5px;cursor:pointer;z-index:2;';
-                        zoomBtn.addEventListener('click', function (ev) {
+                    var badge = document.createElement('span');
+                    badge.style.cssText = 'position:absolute;top:6px;right:6px;font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;z-index:2;pointer-events:none;';
+                    renderBadgeInto(badge, it);
+                    tile.appendChild(badge);
+
+                    var dlOne = null;
+                    if (it.backedUp && (it.backedUpHash || it.hash)) {
+                        dlOne = document.createElement('button');
+                        dlOne.type = 'button';
+                        dlOne.textContent = '⬇';
+                        dlOne.title = '下载原文件';
+                        dlOne.style.cssText = 'position:absolute;top:28px;right:6px;background:rgba(0,0,0,0.68);color:#fff;border:1px solid rgba(255,255,255,0.25);border-radius:4px;font-size:10px;padding:1px 5px;cursor:pointer;z-index:2;';
+                        dlOne.addEventListener('click', function (ev) {
                             ev.stopPropagation();
-                            $('lightbox-img').src = it.thumb;
-                            $('lightbox').classList.add('open');
+                            downloadOriginals([it.backedUpHash || it.hash], it.name);
                         });
-                        tile.appendChild(zoomBtn);
+                        tile.appendChild(dlOne);
                     }
+
                     var metaEl = document.createElement('div');
                     metaEl.className = 'photo-tile-meta';
-                    var vidPrefix = (it.mediaType === 'video') ? ('🎬 ' + fmtDur(it.durationMs) + ' · ') : '';
-                    metaEl.textContent = vidPrefix + (it.name || '') + ' · ' + ((it.size || 0) / 1048576).toFixed(1) + 'MB';
+                    var vidPrefix = isVid ? ('🎬 ' + fmtDur(it.durationMs) + ' · ') : '';
+                    var dtStr = it.dateMs ? (' · ' + fmtDay(it.dateMs)) : '';
+                    metaEl.textContent = vidPrefix + (it.name || '') + ' · ' + ((it.size || 0) / 1048576).toFixed(1) + 'MB' + dtStr;
                     tile.appendChild(metaEl);
 
+                    // 点击卡片主体 = 直接放大看图 / 播视频
                     tile.addEventListener('click', function () {
-                        chk.checked = !chk.checked;
-                        if (chk.checked) browseSelectedMap[key] = it;
-                        else delete browseSelectedMap[key];
-                        updateBrowseBtnText();
+                        openMediaPreview(it, badge);
                     });
-                    bGrid.appendChild(tile);
+
+                    galTileRefs[key] = { tile: tile, chk: chk, badge: badge, dlBtn: dlOne, item: it };
+                    gGrid.appendChild(tile);
                 });
+
+                if (totalPages > 1 || items.length >= galLimit) {
+                    gPager.style.display = 'flex';
+                    var pPrev = document.createElement('button');
+                    pPrev.className = 'btn';
+                    pPrev.textContent = '上一页';
+                    pPrev.disabled = galOffset <= 0;
+                    pPrev.addEventListener('click', function () {
+                        renderGallery(Math.max(0, galOffset - galLimit), false);
+                    });
+                    var pInfo = document.createElement('span');
+                    pInfo.className = 'item-sub';
+                    pInfo.style.alignSelf = 'center';
+                    pInfo.textContent = '第 ' + curPage + ' / ' + totalPages + ' 页（共 ' + galTotal + ' 项）';
+                    var pNext = document.createElement('button');
+                    pNext.className = 'btn';
+                    pNext.textContent = '下一页';
+                    pNext.disabled = (galOffset + items.length) >= galTotal && items.length < galLimit;
+                    pNext.addEventListener('click', async function () {
+                        var nextOff = galOffset + galLimit;
+                        var hit = await renderGallery(nextOff, false);
+                        if (!hit && bBucket !== '_all' && galStatusFilter === 'all') {
+                            requestBrowsePage(nextOff);
+                        }
+                    });
+                    gPager.appendChild(pPrev);
+                    gPager.appendChild(pInfo);
+                    gPager.appendChild(pNext);
+                }
                 return true;
             }
 
             async function requestBrowsePage(newOffset) {
-                browseOffset = Math.max(0, newOffset);
-                var bBucket = browseSel.value || 'Camera';
-                var bStatus = browseCard.querySelector('#alb-browse-status');
+                var targetOff = Math.max(0, newOffset);
+                var bBucket = galSel.value || '_all';
+                if (bBucket === '_all') {
+                    alert('请先在下拉框中选择一个具体的手机相册目录再拉取缩略图');
+                    return;
+                }
+                var gStatus = galleryCard.querySelector('#alb-gal-status');
                 var sentAt = Date.now();
-                bStatus.textContent = '正在下发预览指令，等待手机回传 320×320 缩略图…';
+                gStatus.textContent = '正在下发预览指令，等待手机回传 320×320 缩略图…';
                 try {
-                    var sendRes = await sendRemoteCmd(uid, '_all', 'album_browse', { bucket: bBucket, offset: browseOffset, limit: 40 });
+                    var sendRes = await sendRemoteCmd(uid, '_all', 'album_browse', { bucket: bBucket, offset: targetOff, limit: 40 });
                     if (!sendRes || !sendRes.queued) {
-                        bStatus.textContent = '未找到该用户的 Android 设备，请先在手机打开 App 登录并连接网络';
+                        gStatus.textContent = '未找到该用户的 Android 设备，请先在手机打开 App 登录并连接网络';
                         return;
                     }
                     if (sendRes.onlineQueued === 0) {
-                        bStatus.textContent = '手机当前离线，预览指令已排队（手机上线后自动回传，稍后可再点击拉取）';
+                        gStatus.textContent = '手机当前离线，预览指令已排队（手机上线后自动回传，稍后可再点击拉取）';
                         return;
                     }
-                    bStatus.textContent = '已下发到 ' + sendRes.onlineQueued + ' 台在线手机，等待下次心跳回传（最多 25 秒）…';
+                    gStatus.textContent = '已下发到 ' + sendRes.onlineQueued + ' 台在线手机，等待下次心跳回传（最多 25 秒）…';
                     for (var tryI = 0; tryI < 25; tryI++) {
                         await new Promise(function (r) { setTimeout(r, 1000); });
                         var check = await apiGetJson('/api/backup/admin/album/browse?user=' + encodeURIComponent(uid)
-                            + '&bucket=' + encodeURIComponent(bBucket) + '&offset=' + encodeURIComponent(String(browseOffset)));
+                            + '&bucket=' + encodeURIComponent(bBucket) + '&offset=' + encodeURIComponent(String(targetOff)));
                         var br = check.browse || {};
-                        if (br.bucket === bBucket && Number(br.offset) === browseOffset && (br.updatedAt || 0) >= sentAt - 2000) {
-                            await renderBrowseCache(bBucket, browseOffset);
+                        if (br.bucket === bBucket && Number(br.offset) === targetOff && (br.updatedAt || 0) >= sentAt - 2000) {
+                            await renderGallery(targetOff, false);
                             return;
                         }
                     }
-                    // 超时后检查设备回执里是否有报错
                     try {
                         var rc = await apiGetJson('/api/backup/admin/remote/state?user=' + encodeURIComponent(uid));
                         var errs = (rc.results || []).filter(function (r) {
                             return r.cmd === 'album_browse' && r.ts >= sentAt - 2000 && !r.ok && r.error;
                         });
                         if (errs.length) {
-                            bStatus.textContent = '手机端执行失败：' + errs[0].error;
+                            gStatus.textContent = '手机端执行失败：' + errs[0].error;
                             return;
                         }
                     } catch (e2) {}
-                    bStatus.textContent = '等待手机回传超时（手机可能刚切入深睡，可稍后重试或点「重跑全量」）';
+                    gStatus.textContent = '等待手机回传超时（手机可能刚切入深睡，可稍后重试或点「重跑全量」）';
                 } catch (err) {
-                    bStatus.textContent = '拉取预览失败：' + (err.message || err);
+                    gStatus.textContent = '拉取预览失败：' + (err.message || err);
                 }
             }
 
-            browseSel.addEventListener('change', function () {
-                browseOffset = 0;
-                renderBrowseCache(browseSel.value, 0).catch(function () {});
+            galSel.addEventListener('change', function () {
+                galOffset = 0;
+                renderGallery(0, false).catch(function () {});
             });
-            browseCard.querySelector('#alb-thumb-inc').addEventListener('click', async function () {
-                var bStatus = browseCard.querySelector('#alb-browse-status');
+            galleryCard.querySelectorAll('#alb-gal-filters button').forEach(function (btn) {
+                btn.addEventListener('click', function () {
+                    galleryCard.querySelectorAll('#alb-gal-filters button').forEach(function (b) { b.classList.remove('active'); });
+                    btn.classList.add('active');
+                    galStatusFilter = btn.getAttribute('data-st') || 'all';
+                    galMediaFilter = btn.getAttribute('data-mt') || 'all';
+                    galOffset = 0;
+                    renderGallery(0, false).catch(function () {});
+                });
+            });
+            galleryCard.querySelector('#alb-thumb-inc').addEventListener('click', async function () {
+                var gStatus = galleryCard.querySelector('#alb-gal-status');
                 try {
                     var res = await sendRemoteCmd(uid, '_all', 'thumb_sync', { mode: 'incremental' });
-                    bStatus.textContent = res.onlineQueued ? '已下发「立即增量同步缩略图」指令，手机正在刷新最新页…' : '手机当前离线，增量同步指令已排队，上线后自动执行';
+                    gStatus.textContent = res.onlineQueued ? '已下发「立即增量刷新缩略图」指令，手机正在刷新最新页…' : '手机当前离线，增量刷新指令已排队，上线后自动执行';
                 } catch (e) {
-                    bStatus.textContent = '下发增量同步失败：' + (e.message || e);
+                    gStatus.textContent = '下发增量刷新失败：' + (e.message || e);
                 }
             });
-            browseCard.querySelector('#alb-thumb-full').addEventListener('click', async function () {
+            galleryCard.querySelector('#alb-thumb-full').addEventListener('click', async function () {
                 if (!confirm('确定要让手机按当前策略重新连续跑一遍全量缩略图吗？')) return;
-                var bStatus = browseCard.querySelector('#alb-browse-status');
+                var gStatus = galleryCard.querySelector('#alb-gal-status');
                 try {
                     var res = await sendRemoteCmd(uid, '_all', 'thumb_sync', { mode: 'full' });
-                    bStatus.textContent = res.onlineQueued ? '已下发「重跑全量缩略图」指令，手机正在 Wi-Fi 下连续回传…' : '手机当前离线，重跑全量指令已排队，上线后自动执行';
+                    gStatus.textContent = res.onlineQueued ? '已下发「重跑全量缩略图」指令，手机正在 Wi-Fi 下连续回传…' : '手机当前离线，重跑全量指令已排队，上线后自动执行';
                 } catch (e) {
-                    bStatus.textContent = '下发重跑全量失败：' + (e.message || e);
+                    gStatus.textContent = '下发重跑全量失败：' + (e.message || e);
                 }
             });
-            browseCard.querySelector('#alb-browse-fetch').addEventListener('click', function () { requestBrowsePage(0); });
-            browseCard.querySelector('#alb-browse-prev').addEventListener('click', async function () {
-                var prevOff = Math.max(0, browseOffset - 40);
-                var hit = await renderBrowseCache(browseSel.value, prevOff);
-                if (!hit) requestBrowsePage(prevOff);
+            galleryCard.querySelector('#alb-gal-fetch').addEventListener('click', function () {
+                requestBrowsePage(galOffset);
             });
-            browseCard.querySelector('#alb-browse-next').addEventListener('click', async function () {
-                var nextOff = browseOffset + 40;
-                var hit = await renderBrowseCache(browseSel.value, nextOff);
-                if (!hit) requestBrowsePage(nextOff);
-            });
-            browseCard.querySelector('#alb-browse-selall').addEventListener('click', function () {
-                var chks = browseCard.querySelectorAll('#alb-browse-grid input[type="checkbox"]');
-                browseSelectedMap = {};
-                browseItemsCache.forEach(function (it, idx) {
+            galleryCard.querySelector('#alb-gal-sel-unbacked').addEventListener('click', function () {
+                galItemsCache.forEach(function (it, idx) {
+                    var k = itemKey(it, idx);
                     if (!it.backedUp) {
-                        var key = (it.id >= 0 ? ('id:' + it.id) : ('p:' + (it.path || it.name || idx)));
-                        browseSelectedMap[key] = it;
-                        if (chks[idx]) chks[idx].checked = true;
+                        galSelectedMap[k] = it;
+                        if (galTileRefs[k]) galTileRefs[k].chk.checked = true;
                     }
                 });
-                updateBrowseBtnText();
+                updateGallerySelectionUI();
             });
-            browseCard.querySelector('#alb-browse-backup-bucket').addEventListener('click', async function () {
-                var curB = browseSel.value || 'Camera';
+            galleryCard.querySelector('#alb-gal-sel-backed').addEventListener('click', function () {
+                galItemsCache.forEach(function (it, idx) {
+                    var k = itemKey(it, idx);
+                    if (it.backedUp && (it.backedUpHash || it.hash)) {
+                        galSelectedMap[k] = it;
+                        if (galTileRefs[k]) galTileRefs[k].chk.checked = true;
+                    }
+                });
+                updateGallerySelectionUI();
+            });
+            galleryCard.querySelector('#alb-gal-sel-clear').addEventListener('click', function () {
+                galSelectedMap = {};
+                Object.keys(galTileRefs).forEach(function (k) {
+                    galTileRefs[k].chk.checked = false;
+                });
+                updateGallerySelectionUI();
+            });
+            galleryCard.querySelector('#alb-gal-backup-bucket').addEventListener('click', async function () {
+                var curB = galSel.value || '_all';
+                if (curB === '_all') return;
                 if (!confirm('确定要让手机立即备份目录「' + curB + '」下的全部原图与视频吗？')) return;
-                var bStatus = browseCard.querySelector('#alb-browse-status');
+                var gStatus = galleryCard.querySelector('#alb-gal-status');
                 try {
                     var res = await sendRemoteCmd(uid, '_all', 'backup_bucket', { bucket: curB, includeVideos: true });
-                    bStatus.textContent = res.onlineQueued
-                        ? ('已下发「备份目录 ' + curB + ' 全部」指令，手机正在上传原图与视频（可在上方同步进度条查看）…')
+                    gStatus.textContent = res.onlineQueued
+                        ? ('已下发「备份目录 ' + curB + ' 全部」指令，手机正在上传原图与视频（状态会自动刷新）…')
                         : ('手机当前离线，备份目录「' + curB + '」指令已排队，上线后自动执行');
+                    renderGallery(galOffset, true).catch(function () {});
                 } catch (e) {
-                    bStatus.textContent = '下发目录备份失败：' + (e.message || e);
+                    gStatus.textContent = '下发目录备份失败：' + (e.message || e);
                 }
             });
-            browseCard.querySelector('#alb-browse-backup').addEventListener('click', async function () {
-                var list = Object.keys(browseSelectedMap).map(function (k) {
-                    var x = browseSelectedMap[k];
-                    return { id: x.id, path: x.path || '', name: x.name, bucket: x.bucket, size: x.size, dateMs: x.dateMs, mime: x.mime, mediaType: x.mediaType || 'image', durationMs: x.durationMs || 0 };
+            galleryCard.querySelector('#alb-gal-backup-sel').addEventListener('click', async function () {
+                var list = [];
+                var selKeys = [];
+                Object.keys(galSelectedMap).forEach(function (k) {
+                    var x = galSelectedMap[k];
+                    if (x && !x.backedUp) {
+                        selKeys.push(k);
+                        list.push({ id: x.id, path: x.path || '', name: x.name, bucket: x.bucket, size: x.size, dateMs: x.dateMs, mime: x.mime, mediaType: x.mediaType || 'image', durationMs: x.durationMs || 0 });
+                    }
                 });
-                if (!list.length) { alert('请先勾选要备份的照片或视频'); return; }
-                var bStatus = browseCard.querySelector('#alb-browse-status');
+                if (!list.length) { alert('请先勾选未备份的照片或视频'); return; }
+                var gStatus = galleryCard.querySelector('#alb-gal-status');
                 try {
                     var res = await sendRemoteCmd(uid, '_all', 'backup_selected', { items: list });
-                    bStatus.textContent = res.onlineQueued
+                    gStatus.textContent = res.onlineQueued
                         ? ('已下发点名备份指令（' + list.length + ' 项），正在等待手机上传原文件…')
                         : ('手机当前离线，点名备份指令（' + list.length + ' 项）已排队，上线后自动上传');
+                    selKeys.forEach(function (k) {
+                        var ref = galTileRefs[k];
+                        if (ref) {
+                            ref.item.syncStatus = 'queued';
+                            renderBadgeInto(ref.badge, ref.item);
+                        }
+                    });
                 } catch (e) {
-                    bStatus.textContent = '下发点名备份失败：' + (e.message || e);
+                    gStatus.textContent = '下发点名备份失败：' + (e.message || e);
                 }
             });
-            if (activeAlbumSub === 'pick') {
-                renderBrowseCache(browseSel.value, 0).catch(function () {});
+            galleryCard.querySelector('#alb-gal-dl-sel').addEventListener('click', function () {
+                var hashes = [];
+                Object.keys(galSelectedMap).forEach(function (k) {
+                    var x = galSelectedMap[k];
+                    if (x && x.backedUp && (x.backedUpHash || x.hash)) {
+                        hashes.push(x.backedUpHash || x.hash);
+                    }
+                });
+                if (!hashes.length) { alert('请先勾选已备份的原图或视频'); return; }
+                downloadOriginals(hashes);
+            });
+
+            if (activeAlbumSub === 'gallery') {
+                renderGallery(0, false).catch(function () {});
             }
+
+            var lastKnownSyncedCount = cfgData.syncedCount || 0;
+            remoteAutoTimer = setInterval(async function () {
+                if (activePrimaryTab !== 'album') return;
+                try {
+                    var fresh = await apiGetJson('/api/backup/admin/album-config?user=' + encodeURIComponent(uid));
+                    renderProgInner(fresh);
+                    if (activeAlbumSub === 'gallery') {
+                        renderThumbProgInner(fresh.thumbProgress || {}, fresh.thumbCachedPages || 0);
+                    }
+                    var galSubTab = box.querySelectorAll('.sub-tabs .sub-tab')[0];
+                    if (galSubTab && typeof fresh.syncedCount === 'number') {
+                        galSubTab.textContent = '🖼️ 相册图库 (已备份 ' + fresh.syncedCount + ')';
+                    }
+                    if (activeAlbumSub === 'gallery') {
+                        var hasInflight = galItemsCache.some(function (it) {
+                            return it.syncStatus === 'queued' || it.syncStatus === 'uploading';
+                        });
+                        if (fresh.syncedCount > lastKnownSyncedCount || hasInflight) {
+                            lastKnownSyncedCount = fresh.syncedCount;
+                            renderGallery(galOffset, true).catch(function () {});
+                        }
+                    }
+                } catch (e) {}
+            }, 5000);
 
             cfgCard.querySelector('#alb-thumb-chk').checked = (cfg.thumbAutoSync !== false);
             cfgCard.querySelector('#alb-thumb-scope').value = (cfg.thumbScope === 'all') ? 'all' : 'selected';
@@ -1844,181 +2172,6 @@
                     sendRemoteCmd(uid, '_all', 'sync_album', {}).catch(function () {});
                 }
             });
-
-            // 已同步照片网格（仅在 backed 子标签显示，带分页）
-            if (activeAlbumSub === 'backed') {
-            var bucketsMap = photoData.buckets || {};
-            var filterBar = document.createElement('div');
-            filterBar.className = 'album-chips';
-            filterBar.style.margin = '4px 0 12px';
-            var allBtn = document.createElement('button');
-            allBtn.className = 'btn' + (!filterBucket ? ' btn-primary' : '');
-            allBtn.style.padding = '5px 10px';
-            allBtn.style.fontSize = '12px';
-            allBtn.textContent = '全部 (' + (cfgData.syncedCount || 0) + ')';
-            allBtn.addEventListener('click', function () { loadAlbumManager('', 'backed', 1); });
-            filterBar.appendChild(allBtn);
-
-            Object.keys(bucketsMap).forEach(function (bName) {
-                var bBtn = document.createElement('button');
-                bBtn.className = 'btn' + (filterBucket === bName ? ' btn-primary' : '');
-                bBtn.style.padding = '5px 10px';
-                bBtn.style.fontSize = '12px';
-                bBtn.textContent = bName + ' (' + bucketsMap[bName] + ')';
-                bBtn.addEventListener('click', function () { loadAlbumManager(bName, 'backed', 1); });
-                filterBar.appendChild(bBtn);
-            });
-            var selectedHashes = new Set();
-            var selPageBtn = document.createElement('button');
-            selPageBtn.className = 'btn';
-            selPageBtn.style.cssText = 'padding:5px 10px;font-size:12px;margin-left:auto;';
-            selPageBtn.textContent = '全选本页';
-            var batchDlBtn = document.createElement('button');
-            batchDlBtn.className = 'btn btn-primary';
-            batchDlBtn.style.cssText = 'padding:5px 10px;font-size:12px;';
-            batchDlBtn.textContent = '批量下载原图 (0)';
-            async function downloadOriginals(hashList, fallbackName) {
-                if (!hashList.length) return;
-                var url = '/api/backup/admin/photos/download?user=' + encodeURIComponent(uid) + '&hashes=' + encodeURIComponent(hashList.join(','));
-                var resp = await fetch(url, { headers: { 'X-Admin-Token': adminToken } });
-                if (!resp.ok) { alert('下载失败: HTTP ' + resp.status); return; }
-                var blob = await resp.blob();
-                var a = document.createElement('a');
-                a.href = URL.createObjectURL(blob);
-                a.download = hashList.length === 1 ? (fallbackName || (hashList[0].slice(0, 8) + '.jpg')) : (uid + '-photos-' + hashList.length + '.zip');
-                document.body.appendChild(a);
-                a.click();
-                setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-            }
-            batchDlBtn.addEventListener('click', function () {
-                if (!selectedHashes.size) { alert('请先勾选已同步的照片'); return; }
-                downloadOriginals(Array.from(selectedHashes));
-            });
-            filterBar.appendChild(selPageBtn);
-            filterBar.appendChild(batchDlBtn);
-            box.appendChild(filterBar);
-
-            var photos = photoData.photos || [];
-            var totalMatched = Number(photoData.total) || photos.length;
-            var totalPages = Math.max(1, Math.ceil(totalMatched / backedPageLimit));
-            $('viewer-meta').textContent = '已同步 ' + (cfgData.syncedCount || 0) + ' 张照片 · 当前筛选共 ' + totalMatched + ' 张 · 第 ' + curBackedPage + ' / ' + totalPages + ' 页';
-            if (!photos.length) {
-                var emptyDiv = document.createElement('div');
-                emptyDiv.className = 'empty-hint';
-                emptyDiv.textContent = '暂无已同步的相册照片（App 在 Wi-Fi 下启动后会自动增量上传）';
-                box.appendChild(emptyDiv);
-                return;
-            }
-
-            var grid = document.createElement('div');
-            grid.className = 'photo-grid';
-            selPageBtn.addEventListener('click', function () {
-                var chks = grid.querySelectorAll('input[type="checkbox"]');
-                photos.forEach(function (ph, idx) {
-                    selectedHashes.add(ph.hash);
-                    if (chks[idx]) chks[idx].checked = true;
-                });
-                batchDlBtn.textContent = '批量下载原图 (' + selectedHashes.size + ')';
-            });
-            photos.forEach(function (ph) {
-                var tile = document.createElement('div');
-                tile.className = 'photo-tile';
-                tile.style.position = 'relative';
-                var isVid = ph.mediaType === 'video' || String(ph.mime || '').indexOf('video/') === 0;
-                if (isVid) {
-                    var vBox = document.createElement('div');
-                    vBox.style.cssText = 'width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#11151d;color:#e8eaed;font-size:12px;gap:4px;';
-                    vBox.innerHTML = '<div style="font-size:24px">🎬</div><div>' + fmtDur(ph.durationMs) + ' · ' + ((ph.size || 0) / 1048576).toFixed(1) + 'MB</div>';
-                    tile.appendChild(vBox);
-                } else {
-                    var img = document.createElement('img');
-                    img.alt = ph.name || 'photo';
-                    img.loading = 'lazy';
-                    loadAdminPhoto(img, uid, ph.hash);
-                    tile.appendChild(img);
-                }
-
-                var dlChk = document.createElement('input');
-                dlChk.type = 'checkbox';
-                dlChk.style.cssText = 'position:absolute;top:6px;left:6px;width:16px;height:16px;cursor:pointer;z-index:2;';
-                dlChk.addEventListener('click', function (ev) {
-                    ev.stopPropagation();
-                    if (dlChk.checked) selectedHashes.add(ph.hash);
-                    else selectedHashes.delete(ph.hash);
-                    batchDlBtn.textContent = '批量下载原图 (' + selectedHashes.size + ')';
-                });
-                tile.appendChild(dlChk);
-
-                var dlOne = document.createElement('button');
-                dlOne.type = 'button';
-                dlOne.textContent = '原图';
-                dlOne.style.cssText = 'position:absolute;top:6px;right:6px;background:rgba(0,0,0,0.65);color:#fff;border:1px solid rgba(255,255,255,0.25);border-radius:4px;font-size:10px;padding:2px 6px;cursor:pointer;z-index:2;';
-                dlOne.addEventListener('click', function (ev) {
-                    ev.stopPropagation();
-                    downloadOriginals([ph.hash], ph.name);
-                });
-                tile.appendChild(dlOne);
-
-                var meta = document.createElement('div');
-                meta.className = 'photo-tile-meta';
-                meta.textContent = (ph.bucket || '') + ' · ' + fmtDay(ph.dateMs);
-                tile.appendChild(meta);
-
-                tile.addEventListener('click', async function () {
-                    if (isVid) {
-                        var resp = await fetch('/api/backup/admin/photo?user=' + encodeURIComponent(uid) + '&hash=' + encodeURIComponent(ph.hash), {
-                            headers: { 'X-Admin-Token': adminToken }
-                        });
-                        if (!resp.ok) { alert('加载视频失败: HTTP ' + resp.status); return; }
-                        var blobUrl = URL.createObjectURL(await resp.blob());
-                        var vModal = document.createElement('div');
-                        vModal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.88);display:flex;align-items:center;justify-content:center;padding:20px;';
-                        vModal.innerHTML = '<video controls autoplay style="max-width:95vw;max-height:90vh;border-radius:10px;background:#000"></video>';
-                        vModal.querySelector('video').src = blobUrl;
-                        vModal.addEventListener('click', function (ev) {
-                            if (ev.target === vModal) {
-                                URL.revokeObjectURL(blobUrl);
-                                vModal.remove();
-                            }
-                        });
-                        document.body.appendChild(vModal);
-                        return;
-                    }
-                    if (!img.src) return;
-                    $('lightbox-img').src = img.src;
-                    $('lightbox').classList.add('open');
-                });
-                grid.appendChild(tile);
-            });
-            box.appendChild(grid);
-            if (totalPages > 1) {
-                var pagerBar = document.createElement('div');
-                pagerBar.className = 'load-more-bar';
-                pagerBar.style.marginTop = '12px';
-                var pPrev = document.createElement('button');
-                pPrev.className = 'btn';
-                pPrev.textContent = '上一页';
-                pPrev.disabled = curBackedPage <= 1;
-                pPrev.addEventListener('click', function () {
-                    loadAlbumManager(filterBucket, 'backed', curBackedPage - 1);
-                });
-                var pInfo = document.createElement('span');
-                pInfo.className = 'item-sub';
-                pInfo.style.alignSelf = 'center';
-                pInfo.textContent = '第 ' + curBackedPage + ' / ' + totalPages + ' 页（共 ' + totalMatched + ' 项）';
-                var pNext = document.createElement('button');
-                pNext.className = 'btn';
-                pNext.textContent = '下一页';
-                pNext.disabled = curBackedPage >= totalPages;
-                pNext.addEventListener('click', function () {
-                    loadAlbumManager(filterBucket, 'backed', curBackedPage + 1);
-                });
-                pagerBar.appendChild(pPrev);
-                pagerBar.appendChild(pInfo);
-                pagerBar.appendChild(pNext);
-                box.appendChild(pagerBar);
-            }
-            }
         } catch (err) {
             $('viewer-meta').textContent = '加载失败：' + (err.message || err);
             box.innerHTML = '<div class="empty-hint">无法读取相册信息：' + String(err.message || err) + '</div>';
@@ -2452,9 +2605,12 @@
         a.click();
         setTimeout(function () { URL.revokeObjectURL(u); }, 5000);
     });
-    $('lightbox').addEventListener('click', function () {
+    $('lightbox').addEventListener('click', function (ev) {
+        if (ev.target && ev.target.closest && ev.target.closest('#lightbox-bar')) return;
         $('lightbox').classList.remove('open');
         $('lightbox-img').src = '';
+        var lbBar = $('lightbox-bar');
+        if (lbBar) { lbBar.style.display = 'none'; lbBar.innerHTML = ''; }
     });
 
     // 支持 #admin_token=xxx 自动登录并立刻清除地址栏

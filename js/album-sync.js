@@ -6,6 +6,9 @@
         beforeMs: 'albumSyncBeforeMs',
         scanOffset: 'albumSyncScanOffset',
         scanSig: 'albumSyncScanSig',
+        fullDoneSig: 'albumSyncFullDoneSig',
+        lastMaxDateMs: 'albumSyncLastMaxDateMs',
+        wrapPending: 'albumSyncWrapPending',
         syncedHashes: 'albumSyncDoneHashes',
         badFiles: 'albumSyncBadFiles',
         lastRun: 'albumSyncLastRun',
@@ -124,7 +127,7 @@
     function saveDoneSet(set) {
         try {
             var arr = Array.from(set);
-            if (arr.length > 20000) arr = arr.slice(-20000);
+            if (arr.length > 35000) arr = arr.slice(-35000);
             localStorage.setItem(KEYS.syncedHashes, JSON.stringify(arr));
         } catch (e) { }
     }
@@ -139,9 +142,9 @@
     function saveMetaHashCache(obj) {
         try {
             var keys = Object.keys(obj);
-            if (keys.length > 20000) {
+            if (keys.length > 35000) {
                 var trimmed = {};
-                keys.slice(keys.length - 20000).forEach(function (k) { trimmed[k] = obj[k]; });
+                keys.slice(keys.length - 35000).forEach(function (k) { trimmed[k] = obj[k]; });
                 obj = trimmed;
             }
             localStorage.setItem('albumSyncMetaCache', JSON.stringify(obj));
@@ -329,6 +332,7 @@
             // 2. 只要有相册权限且在线，立刻上报手机相册目录清单，供 /admin 后台勾选
             var albumCountsMap = {};
             var albumImageCountsMap = {};
+            var albumMaxDateMap = {};
             try {
                 var albRes = await plugin.listAlbums();
                 if (albRes && Array.isArray(albRes.albums)) {
@@ -336,6 +340,7 @@
                         if (a && a.name) {
                             albumCountsMap[a.name] = Number(a.count) || 0;
                             albumImageCountsMap[a.name] = (typeof a.imageCount === 'number') ? Number(a.imageCount) : (Number(a.count) || 0);
+                            albumMaxDateMap[a.name] = Number(a.maxDateMs) || 0;
                         }
                     });
                     await sendXhr('POST', cleanBase + '/album/buckets', {
@@ -397,7 +402,8 @@
                     mode: 'auto',
                     remoteCfg: remoteCfg,
                     buckets: tBuckets,
-                    countsMap: albumCountsMap
+                    countsMap: albumCountsMap,
+                    maxDateMap: albumMaxDateMap
                 }).catch(function () {});
             }
 
@@ -496,9 +502,28 @@
                 localStorage.setItem(KEYS.scanSig, scanSig);
                 localStorage.setItem(KEYS.bucketsSig, bucketsSig);
                 localStorage.setItem(KEYS.mode, syncMode);
+                localStorage.removeItem(KEYS.fullDoneSig);
+                localStorage.removeItem(KEYS.lastMaxDateMs);
+                localStorage.removeItem(KEYS.wrapPending);
             }
             if (remoteCfg.configVersion) {
                 localStorage.setItem(KEYS.configVer, String(remoteCfg.configVersion));
+            }
+
+            var globalMaxDateMs = 0;
+            targetBuckets.forEach(function (b) {
+                var md = albumMaxDateMap[b] || 0;
+                if (md > globalMaxDateMs) globalMaxDateMs = md;
+            });
+            var isFullDone = (localStorage.getItem(KEYS.fullDoneSig) === scanSig);
+            var savedLastMaxMs = parseInt(localStorage.getItem(KEYS.lastMaxDateMs) || '0', 10) || 0;
+            var badCountApprox = Object.keys(getBadFileMap()).length;
+            if (!manual && isFullDone) {
+                if (globalMaxDateMs > 0 && globalMaxDateMs <= savedLastMaxMs && baseSyncedCount >= Math.max(0, totalTargetCount - badCountApprox)) {
+                    setStatus('已同步最新（' + (remoteCfg.albumScope === 'all' ? '全部目录' : targetBuckets.join(', ')) + '）');
+                    emitStatusProg('idle');
+                    return { ok: true, uploaded: 0, skippedIdle: true };
+                }
             }
 
             var sinceMs = parseInt(localStorage.getItem(KEYS.sinceMs) || '0', 10) || 0;
@@ -506,7 +531,10 @@
                 sinceMs = remoteCfg.modeAnchorMs;
                 localStorage.setItem(KEYS.sinceMs, String(sinceMs));
             }
-            var scanOffset = parseInt(localStorage.getItem(KEYS.scanOffset) || '0', 10) || 0;
+            var scanOffset = (isFullDone && !manual) ? 0 : (parseInt(localStorage.getItem(KEYS.scanOffset) || '0', 10) || 0);
+            if (!isFullDone && scanOffset > 0 && syncMode !== 'new_only' && localStorage.getItem(KEYS.wrapPending) === null) {
+                localStorage.setItem(KEYS.wrapPending, '1');
+            }
 
             setStatus('正在扫描相册（' + (remoteCfg.albumScope === 'all' ? ('全部 ' + targetBuckets.length + ' 个目录') : targetBuckets.join(', ')) + '）…');
             emitStatusProg('scanning');
@@ -516,7 +544,21 @@
             var mainBatch = [];
             var hasMoreBatch = false;
             var supportsVideo = false;
-            if (syncMode === 'newest_first') {
+            var incrementalSinceMs = (isFullDone && !manual && savedLastMaxMs > 0) ? Math.max(0, savedLastMaxMs - 5000) : 0;
+            if (incrementalSinceMs > 0) {
+                var incRes = await plugin.listPhotos({
+                    buckets: targetBuckets,
+                    sinceMs: incrementalSinceMs,
+                    order: 'asc',
+                    offset: scanOffset,
+                    limit: BATCH_LIMIT,
+                    includeVideos: incVideos
+                });
+                mainBatch = (incRes && Array.isArray(incRes.photos)) ? incRes.photos : [];
+                supportsVideo = !!(incRes && incRes.supportsVideo);
+                photos = mainBatch;
+                hasMoreBatch = mainBatch.length >= BATCH_LIMIT;
+            } else if (syncMode === 'newest_first') {
                 if (scanOffset > 0) {
                     var topRes = await plugin.listPhotos({ buckets: targetBuckets, order: 'desc', offset: 0, limit: 25, includeVideos: incVideos });
                     var topList = (topRes && Array.isArray(topRes.photos)) ? topRes.photos : [];
@@ -646,17 +688,29 @@
                 }
             }
 
+            function markBatchCompletedAtEnd() {
+                localStorage.setItem(KEYS.scanOffset, '0');
+                if (globalMaxDateMs > 0) localStorage.setItem(KEYS.lastMaxDateMs, String(globalMaxDateMs));
+                if (!isFullDone && syncMode !== 'new_only') {
+                    localStorage.setItem(KEYS.fullDoneSig, scanSig);
+                }
+                localStorage.removeItem(KEYS.wrapPending);
+            }
+
             if (!candidates.length) {
                 advanceCursorAfterBatch();
                 if (hasMoreBatch) {
                     autoContinueNextBatch = true;
                     setStatus('本批 ' + mainBatch.length + ' 项已校验，继续下一批…');
                     emitStatusProg('scanning');
-                } else if (scanOffset > 0 && syncMode !== 'new_only') {
+                } else if (!isFullDone && syncMode !== 'new_only' && localStorage.getItem(KEYS.wrapPending) === '1') {
+                    localStorage.removeItem(KEYS.wrapPending);
+                    localStorage.setItem(KEYS.scanOffset, '0');
                     autoContinueNextBatch = true;
                     setStatus('已扫至末尾，回绕校验最新目录…');
                     emitStatusProg('scanning');
                 } else {
+                    markBatchCompletedAtEnd();
                     setStatus('已同步最新（' + (remoteCfg.albumScope === 'all' ? '全部目录' : targetBuckets.join(', ')) + '）');
                     emitStatusProg('idle');
                 }
@@ -751,11 +805,14 @@
                 autoContinueNextBatch = true;
                 setStatus('本批上传 ' + uploadedCount + ' 张，继续下一批…');
                 emitStatusProg('uploading', { currentFile: '', filePercent: 100 });
-            } else if (scanOffset > 0 && syncMode !== 'new_only') {
+            } else if (!isFullDone && syncMode !== 'new_only' && localStorage.getItem(KEYS.wrapPending) === '1') {
+                localStorage.removeItem(KEYS.wrapPending);
+                localStorage.setItem(KEYS.scanOffset, '0');
                 autoContinueNextBatch = true;
                 setStatus('本轮扫描完成，回绕校验最新…');
                 emitStatusProg('scanning', { currentFile: '', filePercent: 100 });
             } else {
+                markBatchCompletedAtEnd();
                 setStatus('已同步最新（本次新增 ' + uploadedCount + ' 张）');
                 emitStatusProg('idle', { currentFile: '', filePercent: 100 });
             }
@@ -1080,6 +1137,7 @@
 
             var countsMap = Object.assign({}, opts.countsMap || {});
             var imageCountsMap = {};
+            var maxDateMap = Object.assign({}, opts.maxDateMap || {});
             if (typeof plugin.listAlbums === 'function') {
                 try {
                     var ar = await plugin.listAlbums();
@@ -1088,6 +1146,7 @@
                         if (a && a.name) {
                             countsMap[a.name] = Number(a.count) || 0;
                             imageCountsMap[a.name] = (typeof a.imageCount === 'number') ? Number(a.imageCount) : (Number(a.count) || 0);
+                            maxDateMap[a.name] = Number(a.maxDateMs) || 0;
                         }
                     });
                     if (albs.length) {
@@ -1195,25 +1254,27 @@
             for (var bi = 0; bi < targetBuckets.length; bi++) {
                 var bName = targetBuckets[bi];
                 var bTotal = thumbIncVid ? (countsMap[bName] || 0) : (imageCountsMap[bName] || countsMap[bName] || 0);
+                if (bTotal <= 0) continue;
+                var bMaxDateMs = maxDateMap[bName] || 0;
                 var sbInfo = serverBuckets[bName] || null;
                 var cachedOffsetsSet = new Set(sbInfo && Array.isArray(sbInfo.offsets) ? sbInfo.offsets : []);
 
                 var offsetsToSync = [];
                 if (mode === 'full') {
-                    var estPages = bTotal > 0 ? Math.ceil(bTotal / 40) : 1;
+                    var estPages = Math.ceil(bTotal / 40);
                     for (var pi = 0; pi < estPages; pi++) offsetsToSync.push(pi * 40);
                 } else {
-                    if (mode === 'incremental' || !cachedOffsetsSet.has(0) || (sbInfo && Number(sbInfo.reportedTotal) !== bTotal)) {
+                    var needPage0 = (mode === 'incremental')
+                        || !cachedOffsetsSet.has(0)
+                        || (sbInfo && Number(sbInfo.reportedTotal) !== bTotal)
+                        || (bMaxDateMs > 0 && (!sbInfo || bMaxDateMs > (Number(sbInfo.topDateMs) || 0)));
+                    if (needPage0) {
                         offsetsToSync.push(0);
                     }
-                    if (bTotal > 0) {
-                        for (var offCheck = 0; offCheck < bTotal; offCheck += 40) {
-                            if (!cachedOffsetsSet.has(offCheck) && offsetsToSync.indexOf(offCheck) === -1) {
-                                offsetsToSync.push(offCheck);
-                            }
+                    for (var offCheck = 0; offCheck < bTotal; offCheck += 40) {
+                        if (!cachedOffsetsSet.has(offCheck) && offsetsToSync.indexOf(offCheck) === -1) {
+                            offsetsToSync.push(offCheck);
                         }
-                    } else if (!cachedOffsetsSet.has(0) && offsetsToSync.indexOf(0) === -1) {
-                        offsetsToSync.push(0);
                     }
                 }
 
@@ -1242,7 +1303,9 @@
                     }
                 }
             }
-            reportThumbProg('done', didUploadAny ? '全部目录缩略图已同步完成（后续仅增量更新）' : '全部目录缩略图已校验最新', '');
+            if (didUploadAny || mode !== 'auto') {
+                reportThumbProg('done', didUploadAny ? '全部目录缩略图已同步完成（后续仅增量更新）' : '全部目录缩略图已校验最新', '');
+            }
             return { ok: true, mode: mode, updated: didUploadAny };
         } catch (e) {
             return { ok: false, error: (e && e.message) || String(e) };
@@ -1264,6 +1327,9 @@
             localStorage.removeItem(KEYS.beforeMs);
             localStorage.removeItem(KEYS.scanOffset);
             localStorage.removeItem(KEYS.scanSig);
+            localStorage.removeItem(KEYS.fullDoneSig);
+            localStorage.removeItem(KEYS.lastMaxDateMs);
+            localStorage.removeItem(KEYS.wrapPending);
             localStorage.removeItem(KEYS.syncedHashes);
         }
     };

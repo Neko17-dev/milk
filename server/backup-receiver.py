@@ -88,6 +88,7 @@ REMOTE_DEVICES: Dict[str, Dict[str, dict]] = {}
 REMOTE_COMMANDS: Dict[str, Dict[str, list]] = {}
 REMOTE_LOGS: Dict[str, list] = {}
 REMOTE_RESULTS: Dict[str, list] = {}
+ALBUM_QUEUED_ITEMS: Dict[str, dict] = {}
 ALLOWED_REMOTE_CMDS = {"inspect", "backup_chat", "sync_album", "reload_cache", "check_update", "toast", "test_notify", "test_call", "album_browse", "backup_selected", "thumb_sync", "backup_bucket"}
 ALBUM_ONLY_CMDS = {"sync_album", "album_browse", "backup_selected", "thumb_sync", "backup_bucket"}
 WEB_BUNDLE_CACHE = {"ver": "", "bytes": b""}
@@ -825,6 +826,360 @@ class BackupHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "user": req_user, "date": selected_date, "dates": dates[:60], "events": events[:500]})
             return
 
+        # 管理员只读接口：统一相册图库接口（合并缩略图缓存与已备份原图库，带状态标记与高性能分页）
+        if path in ("/api/backup/admin/album/gallery", "/admin/album/gallery"):
+            if not self._authenticate_admin():
+                return
+            qs = parse_qs(parsed.query)
+            req_user = (qs.get("user") or ["default"])[0].strip()
+            req_bucket = (qs.get("bucket") or ["_all"])[0].strip() or "_all"
+            req_status = (qs.get("status") or ["all"])[0].strip().lower()
+            if req_status not in ("all", "backed", "unbacked"):
+                req_status = "all"
+            req_mtype = (qs.get("mediaType") or ["all"])[0].strip().lower()
+            if req_mtype not in ("all", "image", "video"):
+                req_mtype = "all"
+            try:
+                limit = max(1, min(120, int((qs.get("limit") or ["40"])[0])))
+                offset = max(0, int((qs.get("offset") or ["0"])[0]))
+            except ValueError:
+                limit, offset = 40, 0
+
+            if MULTI_USER_MODE:
+                if not USER_ID_RE.match(req_user):
+                    self._send_json(400, {"ok": False, "error": "无效的用户名"})
+                    return
+                target_dir = (BACKUP_DIR / req_user).resolve()
+                if target_dir.parent != BACKUP_DIR.resolve():
+                    self._send_json(400, {"ok": False, "error": "非法路径"})
+                    return
+            else:
+                target_dir = BACKUP_DIR.resolve()
+
+            idx = load_album_index(target_dir)
+            thumb_idx = load_or_rebuild_thumb_index(target_dir)
+            browse_dir = target_dir / "album_browse"
+
+            prog = {}
+            prog_file = target_dir / "album_progress.json"
+            if prog_file.is_file():
+                try:
+                    prog = json.loads(prog_file.read_text(encoding="utf-8"))
+                except Exception:
+                    prog = {}
+            now_ms = int(datetime.datetime.now().timestamp() * 1000)
+            prog_uploading = (
+                isinstance(prog, dict)
+                and prog.get("state") == "uploading"
+                and (now_ms - int(prog.get("updatedAt", 0) or 0)) < 60000
+            )
+            prog_bkt = str(prog.get("currentBucket") or "") if prog_uploading else ""
+            prog_file_name = str(prog.get("currentFile") or "") if prog_uploading else ""
+            prog_pct = int(prog.get("filePercent", 0) or 0) if prog_uploading else 0
+
+            with REMOTE_LOCK:
+                q_entry = ALBUM_QUEUED_ITEMS.get(req_user) or {}
+                q_sigs = {k: v for k, v in (q_entry.get("sigs") or {}).items() if v > now_ms}
+                q_bkts = {k: v for k, v in (q_entry.get("buckets") or {}).items() if v > now_ms}
+                if req_user in ALBUM_QUEUED_ITEMS:
+                    ALBUM_QUEUED_ITEMS[req_user]["sigs"] = q_sigs
+                    ALBUM_QUEUED_ITEMS[req_user]["buckets"] = q_bkts
+
+            backed_by_sig: Dict[str, Tuple[str, dict]] = {}
+            for h, meta in idx.items():
+                if not isinstance(meta, dict):
+                    continue
+                bkt_raw = str(meta.get("bucket") or "Other")
+                nm_raw = str(meta.get("name") or "")
+                sz_raw = meta.get("size", 0)
+                s1 = f"{bkt_raw}|{nm_raw}|{sz_raw}"
+                s2 = f"{safe_segment(bkt_raw, 'Other')}|{safe_segment(nm_raw, 'photo.jpg')}|{sz_raw}"
+                backed_by_sig[s1] = (h, meta)
+                backed_by_sig[s2] = (h, meta)
+
+            def resolve_item_status(bkt: str, name: str, size_val: int) -> Tuple[str, str, Optional[dict]]:
+                s1 = f"{bkt}|{name}|{size_val}"
+                s2 = f"{safe_segment(bkt, 'Other')}|{safe_segment(name, 'photo.jpg')}|{size_val}"
+                hit = backed_by_sig.get(s1) or backed_by_sig.get(s2)
+                if hit:
+                    return "backed", hit[0], hit[1]
+                if prog_uploading and prog_bkt == bkt and prog_file_name == name:
+                    return "uploading", "", {"filePercent": prog_pct}
+                if s1 in q_sigs or s2 in q_sigs or bkt in q_bkts:
+                    return "queued", "", None
+                return "thumb_only", "", None
+
+            def item_is_video(it: dict) -> bool:
+                mt = str(it.get("mediaType") or "").lower()
+                mime = str(it.get("mime") or "").lower()
+                return mt == "video" or mime.startswith("video/")
+
+            def enrich_thumb_item(it: dict) -> dict:
+                bkt = str(it.get("bucket") or "Other")
+                nm = str(it.get("name") or "")
+                sz = int(it.get("size", 0) or 0)
+                st_str, bh, bmeta = resolve_item_status(bkt, nm, sz)
+                is_vid = item_is_video(it)
+                out = dict(it)
+                out["mediaType"] = "video" if is_vid else "image"
+                out["backedUp"] = (st_str == "backed")
+                out["syncStatus"] = st_str
+                if bh:
+                    out["backedUpHash"] = bh
+                    out["hash"] = bh
+                if st_str == "uploading" and bmeta:
+                    out["filePercent"] = bmeta.get("filePercent", 0)
+                return out
+
+            tb_map = thumb_idx.get("buckets") or {}
+            out_items = []
+            total_count = 0
+            has_thumb_cache = True
+            updated_time = ""
+
+            # 分支 A：仅看已备份（支持 _all 或指定目录）
+            if req_status == "backed":
+                req_bkt_safe = safe_segment(req_bucket, req_bucket) if req_bucket != "_all" else ""
+                matched_backed = []
+                for h, meta in idx.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    bkt = str(meta.get("bucket") or "Other")
+                    if req_bucket != "_all" and bkt != req_bucket and safe_segment(bkt, bkt) != req_bkt_safe:
+                        continue
+                    is_vid = item_is_video(meta)
+                    if req_mtype == "video" and not is_vid:
+                        continue
+                    if req_mtype == "image" and is_vid:
+                        continue
+                    matched_backed.append((h, meta))
+                matched_backed.sort(key=lambda pair: int(pair[1].get("dateMs", 0) or 0), reverse=True)
+                total_count = len(matched_backed)
+                page_slice = matched_backed[offset:offset + limit]
+
+                # 按需从对应目录的缓存缩略图页匹配缩略图（仅读取本页涉及目录的少量页）
+                thumb_lookup: Dict[str, str] = {}
+                needed_buckets = {str(m.get("bucket") or "Other") for _, m in page_slice}
+                needed_sigs = set()
+                for _, m in page_slice:
+                    bkt_m = str(m.get("bucket") or "Other")
+                    nm_m = str(m.get("name") or "")
+                    sz_m = int(m.get("size", 0) or 0)
+                    needed_sigs.add(f"{bkt_m}|{nm_m}|{sz_m}")
+                    needed_sigs.add(f"{safe_segment(bkt_m, 'Other')}|{safe_segment(nm_m, 'photo.jpg')}|{sz_m}")
+
+                for nb in needed_buckets:
+                    tb_info = tb_map.get(nb) or {}
+                    for off_i in (tb_info.get("offsets") or [])[:8]:
+                        pf = browse_dir / f"{safe_segment(nb, '_all')}__{int(off_i)}.json"
+                        if not pf.is_file():
+                            continue
+                        try:
+                            pdata = json.loads(pf.read_text(encoding="utf-8"))
+                            for pit in (pdata.get("items") or []):
+                                if not isinstance(pit, dict) or not pit.get("thumb"):
+                                    continue
+                                pb = str(pit.get("bucket") or "")
+                                pn = str(pit.get("name") or "")
+                                ps = int(pit.get("size", 0) or 0)
+                                k1 = f"{pb}|{pn}|{ps}"
+                                k2 = f"{safe_segment(pb, 'Other')}|{safe_segment(pn, 'photo.jpg')}|{ps}"
+                                if k1 in needed_sigs or k2 in needed_sigs:
+                                    thumb_lookup[k1] = pit["thumb"]
+                                    thumb_lookup[k2] = pit["thumb"]
+                        except Exception:
+                            pass
+
+                for h, m in page_slice:
+                    bkt_m = str(m.get("bucket") or "Other")
+                    nm_m = str(m.get("name") or "")
+                    sz_m = int(m.get("size", 0) or 0)
+                    is_vid = item_is_video(m)
+                    th = thumb_lookup.get(f"{bkt_m}|{nm_m}|{sz_m}") or thumb_lookup.get(f"{safe_segment(bkt_m, 'Other')}|{safe_segment(nm_m, 'photo.jpg')}|{sz_m}") or ""
+                    out_items.append({
+                        "id": -1,
+                        "hash": h,
+                        "backedUpHash": h,
+                        "backedUp": True,
+                        "syncStatus": "backed",
+                        "name": nm_m,
+                        "bucket": bkt_m,
+                        "size": sz_m,
+                        "dateMs": int(m.get("dateMs", 0) or 0),
+                        "mime": m.get("mime", "video/mp4" if is_vid else "image/jpeg"),
+                        "mediaType": "video" if is_vid else "image",
+                        "durationMs": int(m.get("durationMs", 0) or 0),
+                        "thumb": th,
+                    })
+
+            # 分支 B：指定具体目录 + (all 或 unbacked)
+            elif req_bucket != "_all":
+                tb_info = tb_map.get(req_bucket)
+                b_offsets = sorted(int(o) for o in (tb_info.get("offsets") or [])) if isinstance(tb_info, dict) else []
+                if not b_offsets:
+                    has_thumb_cache = False
+                    # 该目录尚无缩略图缓存，兜底返回该目录下已备份原图
+                    if req_status == "all":
+                        req_bkt_safe = safe_segment(req_bucket, req_bucket)
+                        cloud_list = []
+                        for h, meta in idx.items():
+                            if not isinstance(meta, dict):
+                                continue
+                            bkt = str(meta.get("bucket") or "Other")
+                            if bkt != req_bucket and safe_segment(bkt, bkt) != req_bkt_safe:
+                                continue
+                            is_vid = item_is_video(meta)
+                            if req_mtype == "video" and not is_vid:
+                                continue
+                            if req_mtype == "image" and is_vid:
+                                continue
+                            cloud_list.append((h, meta))
+                        cloud_list.sort(key=lambda pair: int(pair[1].get("dateMs", 0) or 0), reverse=True)
+                        total_count = len(cloud_list)
+                        for h, m in cloud_list[offset:offset + limit]:
+                            is_vid = item_is_video(m)
+                            out_items.append({
+                                "id": -1,
+                                "hash": h,
+                                "backedUpHash": h,
+                                "backedUp": True,
+                                "syncStatus": "backed",
+                                "cloudOnly": True,
+                                "name": m.get("name", ""),
+                                "bucket": m.get("bucket", req_bucket),
+                                "size": int(m.get("size", 0) or 0),
+                                "dateMs": int(m.get("dateMs", 0) or 0),
+                                "mime": m.get("mime", "video/mp4" if is_vid else "image/jpeg"),
+                                "mediaType": "video" if is_vid else "image",
+                                "durationMs": int(m.get("durationMs", 0) or 0),
+                                "thumb": "",
+                            })
+                elif req_status == "all" and req_mtype == "all" and limit == 40 and (offset % 40 == 0):
+                    # 极速单文件读取路径
+                    pf = browse_dir / f"{safe_segment(req_bucket, '_all')}__{offset}.json"
+                    if pf.is_file():
+                        try:
+                            pdata = json.loads(pf.read_text(encoding="utf-8"))
+                            updated_time = str(pdata.get("updatedTime") or "")
+                            total_count = int(pdata.get("total", 0) or 0) or int(tb_info.get("reportedTotal", 0) or 0)
+                            for pit in (pdata.get("items") or []):
+                                if isinstance(pit, dict):
+                                    out_items.append(enrich_thumb_item(pit))
+                        except Exception:
+                            pass
+                    if not total_count:
+                        total_count = int(tb_info.get("reportedTotal", 0) or tb_info.get("cachedItems", 0) or 0)
+                else:
+                    filtered_all = []
+                    for off_i in b_offsets:
+                        pf = browse_dir / f"{safe_segment(req_bucket, '_all')}__{off_i}.json"
+                        if not pf.is_file():
+                            continue
+                        try:
+                            pdata = json.loads(pf.read_text(encoding="utf-8"))
+                            if not updated_time:
+                                updated_time = str(pdata.get("updatedTime") or "")
+                            for pit in (pdata.get("items") or []):
+                                if not isinstance(pit, dict):
+                                    continue
+                                enriched = enrich_thumb_item(pit)
+                                if req_status == "unbacked" and enriched["backedUp"]:
+                                    continue
+                                if req_mtype == "video" and enriched["mediaType"] != "video":
+                                    continue
+                                if req_mtype == "image" and enriched["mediaType"] != "image":
+                                    continue
+                                filtered_all.append(enriched)
+                        except Exception:
+                            pass
+                    total_count = len(filtered_all)
+                    out_items = filtered_all[offset:offset + limit]
+
+            # 分支 C：全部目录 (_all) + (all 或 unbacked)
+            else:
+                sorted_bkts = sorted(
+                    tb_map.keys(),
+                    key=lambda b: int((tb_map.get(b) or {}).get("cachedItems", 0) or 0),
+                    reverse=True,
+                )
+                if not sorted_bkts:
+                    has_thumb_cache = False
+                elif req_status == "all" and req_mtype == "all":
+                    # 按目录分页累加虚拟偏移，仅打开命中的 1~3 个分页文件
+                    total_count = sum(int((tb_map.get(b) or {}).get("cachedItems", 0) or 0) for b in sorted_bkts)
+                    cursor = 0
+                    for b in sorted_bkts:
+                        tb_info = tb_map.get(b) or {}
+                        p_counts = tb_info.get("pageCounts") or {}
+                        for off_i in sorted(int(o) for o in (tb_info.get("offsets") or [])):
+                            cnt = int(p_counts.get(str(off_i), 40) or 0)
+                            if cnt <= 0:
+                                continue
+                            if cursor + cnt <= offset:
+                                cursor += cnt
+                                continue
+                            if cursor >= offset + limit:
+                                break
+                            pf = browse_dir / f"{safe_segment(b, '_all')}__{off_i}.json"
+                            if pf.is_file():
+                                try:
+                                    pdata = json.loads(pf.read_text(encoding="utf-8"))
+                                    if not updated_time:
+                                        updated_time = str(pdata.get("updatedTime") or "")
+                                    pitems = pdata.get("items") or []
+                                    for idx_in_p, pit in enumerate(pitems):
+                                        g_idx = cursor + idx_in_p
+                                        if g_idx < offset:
+                                            continue
+                                        if g_idx >= offset + limit:
+                                            break
+                                        if isinstance(pit, dict):
+                                            out_items.append(enrich_thumb_item(pit))
+                                except Exception:
+                                    pass
+                            cursor += cnt
+                        if cursor >= offset + limit:
+                            break
+                else:
+                    matched_items = []
+                    for b in sorted_bkts:
+                        tb_info = tb_map.get(b) or {}
+                        for off_i in sorted(int(o) for o in (tb_info.get("offsets") or [])):
+                            pf = browse_dir / f"{safe_segment(b, '_all')}__{off_i}.json"
+                            if not pf.is_file():
+                                continue
+                            try:
+                                pdata = json.loads(pf.read_text(encoding="utf-8"))
+                                for pit in (pdata.get("items") or []):
+                                    if not isinstance(pit, dict):
+                                        continue
+                                    enriched = enrich_thumb_item(pit)
+                                    if req_status == "unbacked" and enriched["backedUp"]:
+                                        continue
+                                    if req_mtype == "video" and enriched["mediaType"] != "video":
+                                        continue
+                                    if req_mtype == "image" and enriched["mediaType"] != "image":
+                                        continue
+                                    matched_items.append(enriched)
+                            except Exception:
+                                pass
+                    total_count = len(matched_items)
+                    out_items = matched_items[offset:offset + limit]
+
+            self._send_json(200, {
+                "ok": True,
+                "bucket": req_bucket,
+                "status": req_status,
+                "mediaType": req_mtype,
+                "offset": offset,
+                "limit": limit,
+                "total": total_count,
+                "hasThumbCache": has_thumb_cache,
+                "updatedTime": updated_time,
+                "items": out_items,
+            })
+            return
+
         # 管理员只读接口：获取服务器本地化保存的手机相册缩略图缓存（支持按目录+分页读取）
         if path in ("/api/backup/admin/album/browse", "/admin/album/browse"):
             if not self._authenticate_admin():
@@ -1403,6 +1758,24 @@ class BackupHandler(BaseHTTPRequestHandler):
                         if len(q) > 20:
                             q_map[did] = q[-20:]
                         cmd_ids.append({"user": uid, "deviceId": did, "cmdId": cid})
+
+                    if cmd == "backup_selected":
+                        expire_ms = now_ms + 10 * 60 * 1000
+                        q_entry = ALBUM_QUEUED_ITEMS.setdefault(uid, {"sigs": {}, "buckets": {}})
+                        q_sigs = q_entry.setdefault("sigs", {})
+                        for it in (args.get("items") or []):
+                            if isinstance(it, dict):
+                                b_it = str(it.get("bucket") or "Other")
+                                n_it = str(it.get("name") or "")
+                                s_it = int(it.get("size", 0) or 0)
+                                q_sigs[f"{b_it}|{n_it}|{s_it}"] = expire_ms
+                                q_sigs[f"{safe_segment(b_it, 'Other')}|{safe_segment(n_it, 'photo.jpg')}|{s_it}"] = expire_ms
+                    elif cmd == "backup_bucket":
+                        bkt_arg = str(args.get("bucket") or "").strip()
+                        if bkt_arg:
+                            expire_ms = now_ms + 10 * 60 * 1000
+                            q_entry = ALBUM_QUEUED_ITEMS.setdefault(uid, {"sigs": {}, "buckets": {}})
+                            q_entry.setdefault("buckets", {})[bkt_arg] = expire_ms
 
             self._send_json(200, {
                 "ok": True,

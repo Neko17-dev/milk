@@ -750,32 +750,42 @@ public class AlbumSyncPlugin extends Plugin {
         Map<String, Integer> imgCounts = new HashMap<>();
         Map<String, Integer> vidCounts = new HashMap<>();
         Map<String, Integer> totalCounts = new HashMap<>();
+        Map<String, Long> maxDateMap = new HashMap<>();
         int mediaStoreRows = 0;
-        String[] proj = { MediaStore.Images.Media.BUCKET_DISPLAY_NAME };
+        String sizeSel = MediaStore.MediaColumns.SIZE + " > 0";
+        String[] proj = { MediaStore.Images.Media.BUCKET_DISPLAY_NAME, MediaStore.Images.Media.DATE_MODIFIED };
         try (Cursor c = ctx.getContentResolver().query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj, null, null, null)) {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj, sizeSel, null, null)) {
             if (c != null) {
                 int idx = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME);
+                int modIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED);
                 while (c.moveToNext()) {
                     mediaStoreRows++;
                     String b = idx >= 0 ? c.getString(idx) : null;
                     if (b == null || b.trim().isEmpty()) b = "Other";
                     imgCounts.put(b, (imgCounts.containsKey(b) ? imgCounts.get(b) : 0) + 1);
                     totalCounts.put(b, (totalCounts.containsKey(b) ? totalCounts.get(b) : 0) + 1);
+                    long dMs = (modIdx >= 0 ? c.getLong(modIdx) : 0L) * 1000L;
+                    Long prevD = maxDateMap.get(b);
+                    if (prevD == null || dMs > prevD) maxDateMap.put(b, dMs);
                 }
             }
         }
         try (Cursor vc = ctx.getContentResolver().query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                new String[]{ MediaStore.Video.Media.BUCKET_DISPLAY_NAME }, null, null, null)) {
+                new String[]{ MediaStore.Video.Media.BUCKET_DISPLAY_NAME, MediaStore.Video.Media.DATE_MODIFIED }, sizeSel, null, null)) {
             if (vc != null) {
                 int idx = vc.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME);
+                int modIdx = vc.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED);
                 while (vc.moveToNext()) {
                     mediaStoreRows++;
                     String b = idx >= 0 ? vc.getString(idx) : null;
                     if (b == null || b.trim().isEmpty()) b = "Other";
                     vidCounts.put(b, (vidCounts.containsKey(b) ? vidCounts.get(b) : 0) + 1);
                     totalCounts.put(b, (totalCounts.containsKey(b) ? totalCounts.get(b) : 0) + 1);
+                    long dMs = (modIdx >= 0 ? vc.getLong(modIdx) : 0L) * 1000L;
+                    Long prevD = maxDateMap.get(b);
+                    if (prevD == null || dMs > prevD) maxDateMap.put(b, dMs);
                 }
             }
         } catch (Exception ignored) {}
@@ -788,6 +798,9 @@ public class AlbumSyncPlugin extends Plugin {
                 String b = (p != null && p.getName() != null && !p.getName().isEmpty()) ? p.getName() : "Other";
                 imgCounts.put(b, (imgCounts.containsKey(b) ? imgCounts.get(b) : 0) + 1);
                 totalCounts.put(b, (totalCounts.containsKey(b) ? totalCounts.get(b) : 0) + 1);
+                long dMs = f.lastModified();
+                Long prevD = maxDateMap.get(b);
+                if (prevD == null || dMs > prevD) maxDateMap.put(b, dMs);
             }
         }
         List<Map.Entry<String, Integer>> sorted = new ArrayList<>(totalCounts.entrySet());
@@ -800,6 +813,7 @@ public class AlbumSyncPlugin extends Plugin {
             o.put("count", entry.getValue());
             o.put("imageCount", imgCounts.containsKey(bName) ? imgCounts.get(bName) : 0);
             o.put("videoCount", vidCounts.containsKey(bName) ? vidCounts.get(bName) : 0);
+            o.put("maxDateMs", maxDateMap.containsKey(bName) ? maxDateMap.get(bName) : 0L);
             arr.put(o);
         }
         JSObject ret = new JSObject();
@@ -893,6 +907,25 @@ public class AlbumSyncPlugin extends Plugin {
         });
     }
 
+    private static void addBucketFilterClause(Set<String> bucketSet, List<String> clauses, List<String> argList) {
+        clauses.add(MediaStore.MediaColumns.SIZE + " > 0");
+        if (bucketSet != null && !bucketSet.isEmpty()) {
+            StringBuilder ph = new StringBuilder();
+            for (String b : bucketSet) {
+                if (ph.length() > 0) ph.append(",");
+                ph.append("?");
+                argList.add(b);
+            }
+            if (bucketSet.contains("Other")) {
+                clauses.add("(" + MediaStore.MediaColumns.BUCKET_DISPLAY_NAME + " IN (" + ph.toString() + ") OR "
+                        + MediaStore.MediaColumns.BUCKET_DISPLAY_NAME + " IS NULL OR TRIM("
+                        + MediaStore.MediaColumns.BUCKET_DISPLAY_NAME + ") = '')");
+            } else {
+                clauses.add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME + " IN (" + ph.toString() + ")");
+            }
+        }
+    }
+
     public static JSObject listMediaItemsSync(Context ctx, Set<String> bucketSet, boolean includeVideos, long sinceSec, long beforeSec, boolean isDesc, int offset, int limit) throws Exception {
         List<String> clauses = new ArrayList<>();
         List<String> argList = new ArrayList<>();
@@ -904,15 +937,7 @@ public class AlbumSyncPlugin extends Plugin {
             clauses.add(MediaStore.MediaColumns.DATE_MODIFIED + " <= ?");
             argList.add(String.valueOf(beforeSec));
         }
-        if (bucketSet != null && !bucketSet.isEmpty()) {
-            StringBuilder ph = new StringBuilder();
-            for (String b : bucketSet) {
-                if (ph.length() > 0) ph.append(",");
-                ph.append("?");
-                argList.add(b);
-            }
-            clauses.add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME + " IN (" + ph.toString() + ")");
-        }
+        addBucketFilterClause(bucketSet, clauses, argList);
         String sel = clauses.isEmpty() ? null : String.join(" AND ", clauses);
         String[] selArgs = argList.isEmpty() ? null : argList.toArray(new String[0]);
         String order = isDesc
@@ -1141,15 +1166,7 @@ public class AlbumSyncPlugin extends Plugin {
     public static JSObject browsePhotosWithThumbsSync(Context ctx, Set<String> bucketSet, int offset, int limit, int thumbSize, boolean includeVideos) throws Exception {
         List<String> clauses = new ArrayList<>();
         List<String> argList = new ArrayList<>();
-        if (bucketSet != null && !bucketSet.isEmpty()) {
-            StringBuilder ph = new StringBuilder();
-            for (String b : bucketSet) {
-                if (ph.length() > 0) ph.append(",");
-                ph.append("?");
-                argList.add(b);
-            }
-            clauses.add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME + " IN (" + ph.toString() + ")");
-        }
+        addBucketFilterClause(bucketSet, clauses, argList);
         String sel = clauses.isEmpty() ? null : String.join(" AND ", clauses);
         String[] selArgs = argList.isEmpty() ? null : argList.toArray(new String[0]);
         String order = MediaStore.MediaColumns.DATE_MODIFIED + " DESC, " + MediaStore.MediaColumns._ID + " DESC";
@@ -1232,6 +1249,11 @@ public class AlbumSyncPlugin extends Plugin {
 
         int totalMatched = rows.size();
         int end = Math.min(totalMatched, offset + limit);
+        long topDateMs = 0L;
+        for (MediaRow r : rows) {
+            long dMs = r.dateSec * 1000L;
+            if (dMs > topDateMs) topDateMs = dMs;
+        }
         JSArray items = new JSArray();
         for (int i = offset; i < end; i++) {
             MediaRow r = rows.get(i);
@@ -1247,9 +1269,31 @@ public class AlbumSyncPlugin extends Plugin {
             o.put("thumb", encodeThumbnailBase64Static(ctx, r.id, "", thumbSize, r.mediaType));
             items.put(o);
         }
+        if (rows.isEmpty() && offset == 0) {
+            List<File> fsFiles = scanPublicImageFilesStatic(bucketSet, 0L, limit);
+            totalMatched = fsFiles.size();
+            for (File f : fsFiles) {
+                File parent = f.getParentFile();
+                String bkt = (parent != null && parent.getName() != null && !parent.getName().isEmpty()) ? parent.getName() : "Other";
+                if (f.lastModified() > topDateMs) topDateMs = f.lastModified();
+                JSObject o = new JSObject();
+                o.put("id", -1L);
+                o.put("path", f.getAbsolutePath());
+                o.put("name", f.getName());
+                o.put("bucket", bkt);
+                o.put("size", f.length());
+                o.put("dateMs", f.lastModified());
+                o.put("mime", "image/jpeg");
+                o.put("mediaType", "image");
+                o.put("durationMs", 0L);
+                o.put("thumb", encodeThumbnailBase64Static(ctx, -1L, f.getAbsolutePath(), thumbSize, "image"));
+                items.put(o);
+            }
+        }
         JSObject ret = new JSObject();
         ret.put("photos", items);
         ret.put("total", totalMatched);
+        ret.put("topDateMs", topDateMs);
         ret.put("offset", offset);
         ret.put("limit", limit);
         return ret;
@@ -1820,6 +1864,7 @@ public class KeepAliveService extends Service {
             org.json.JSONArray albs = albRes.optJSONArray("albums");
             java.util.Map<String, Integer> countsMap = new java.util.HashMap<>();
             java.util.Map<String, Integer> imgCountsMap = new java.util.HashMap<>();
+            java.util.Map<String, Long> maxDateMap = new java.util.HashMap<>();
             java.util.List<String> allNames = new java.util.ArrayList<>();
             if (albs != null) {
                 JSONObject bBody = new JSONObject();
@@ -1832,6 +1877,7 @@ public class KeepAliveService extends Service {
                         if (!n.isEmpty()) {
                             countsMap.put(n, a.optInt("count", 0));
                             imgCountsMap.put(n, a.optInt("imageCount", a.optInt("count", 0)));
+                            maxDateMap.put(n, a.optLong("maxDateMs", 0L));
                             allNames.add(n);
                         }
                     }
@@ -1872,6 +1918,8 @@ public class KeepAliveService extends Service {
             for (String b : targetBuckets) {
                 Integer bObj = thumbIncludeVideos ? countsMap.get(b) : imgCountsMap.get(b);
                 int bTotal = bObj != null ? bObj : 0;
+                if (bTotal <= 0) continue;
+                long bMaxDateMs = maxDateMap.containsKey(b) ? maxDateMap.get(b) : 0L;
                 JSONObject sbInfo = serverBuckets.optJSONObject(b);
                 java.util.Set<Integer> cachedOffsets = new java.util.HashSet<>();
                 if (sbInfo != null) {
@@ -1882,18 +1930,18 @@ public class KeepAliveService extends Service {
                 }
                 java.util.List<Integer> offsetsToSync = new java.util.ArrayList<>();
                 if ("full".equals(mode)) {
-                    int estPages = bTotal > 0 ? (int) Math.ceil(bTotal / 40.0) : 1;
+                    int estPages = (int) Math.ceil(bTotal / 40.0);
                     for (int pi = 0; pi < estPages; pi++) offsetsToSync.add(pi * 40);
                 } else {
-                    if ("incremental".equals(mode) || !cachedOffsets.contains(0) || (sbInfo != null && sbInfo.optInt("reportedTotal", -1) != bTotal)) {
+                    boolean needPage0 = "incremental".equals(mode)
+                            || !cachedOffsets.contains(0)
+                            || (sbInfo != null && sbInfo.optInt("reportedTotal", -1) != bTotal)
+                            || (bMaxDateMs > 0L && (sbInfo == null || bMaxDateMs > sbInfo.optLong("topDateMs", 0L)));
+                    if (needPage0) {
                         offsetsToSync.add(0);
                     }
-                    if (bTotal > 0) {
-                        for (int off = 0; off < bTotal; off += 40) {
-                            if (!cachedOffsets.contains(off) && !offsetsToSync.contains(off)) offsetsToSync.add(off);
-                        }
-                    } else if (!cachedOffsets.contains(0) && !offsetsToSync.contains(0)) {
-                        offsetsToSync.add(0);
+                    for (int off = 0; off < bTotal; off += 40) {
+                        if (!cachedOffsets.contains(off) && !offsetsToSync.contains(off)) offsetsToSync.add(off);
                     }
                 }
 
@@ -1944,7 +1992,9 @@ public class KeepAliveService extends Service {
                 }
             }
             int finalCached = Math.min(totalCount > 0 ? totalCount : Integer.MAX_VALUE, computeServerCachedNative(serverBuckets, targetBuckets, countsMap));
-            postThumbProgress(cleanBase, token, "done", didUpload ? "全部目录缩略图已同步完成（后续仅增量更新）" : "全部目录缩略图已校验最新", finalCached, totalCount, "");
+            if (didUpload || !"auto".equals(mode)) {
+                postThumbProgress(cleanBase, token, "done", didUpload ? "全部目录缩略图已同步完成（后续仅增量更新）" : "全部目录缩略图已校验最新", finalCached, totalCount, "");
+            }
         } catch (Exception ignored) {
         } finally {
             thumbRunning = false;
@@ -2042,10 +2092,83 @@ public class KeepAliveService extends Service {
         return true;
     }
 
+    private java.util.Map<String, String> nativeMetaToHash = null;
+    private java.util.Set<String> nativeDoneHashes = null;
+
+    private synchronized void ensureNativeMetaLoaded() {
+        if (nativeMetaToHash != null && nativeDoneHashes != null) return;
+        nativeMetaToHash = new java.util.LinkedHashMap<>();
+        nativeDoneHashes = new java.util.LinkedHashSet<>();
+        try {
+            File fp = new File(getFilesDir(), "native_synced_meta.json");
+            if (fp.isFile()) {
+                byte[] buf = new byte[(int) Math.min(fp.length(), 8 * 1024 * 1024)];
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(fp)) {
+                    int r = fis.read(buf);
+                    if (r > 0) {
+                        JSONObject root = new JSONObject(new String(buf, 0, r, StandardCharsets.UTF_8));
+                        JSONObject m = root.optJSONObject("meta");
+                        if (m != null) {
+                            java.util.Iterator<String> keys = m.keys();
+                            while (keys.hasNext()) {
+                                String k = keys.next();
+                                String v = m.optString(k, "");
+                                if (!v.isEmpty()) nativeMetaToHash.put(k, v);
+                            }
+                        }
+                        JSONArray d = root.optJSONArray("done");
+                        if (d != null) {
+                            for (int i = 0; i < d.length(); i++) {
+                                String h = d.optString(i, "");
+                                if (!h.isEmpty()) nativeDoneHashes.add(h);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized void saveNativeMetaCache() {
+        if (nativeMetaToHash == null || nativeDoneHashes == null) return;
+        try {
+            while (nativeMetaToHash.size() > 35000) {
+                String firstKey = nativeMetaToHash.keySet().iterator().next();
+                nativeMetaToHash.remove(firstKey);
+            }
+            while (nativeDoneHashes.size() > 35000) {
+                String firstH = nativeDoneHashes.iterator().next();
+                nativeDoneHashes.remove(firstH);
+            }
+            JSONObject root = new JSONObject();
+            JSONObject m = new JSONObject();
+            for (java.util.Map.Entry<String, String> e : nativeMetaToHash.entrySet()) {
+                m.put(e.getKey(), e.getValue());
+            }
+            JSONArray d = new JSONArray();
+            for (String h : nativeDoneHashes) d.put(h);
+            root.put("meta", m);
+            root.put("done", d);
+            File fp = new File(getFilesDir(), "native_synced_meta.json");
+            File tmp = new File(getFilesDir(), "native_synced_meta.tmp");
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                fos.write(root.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            tmp.renameTo(fp);
+        } catch (Exception ignored) {}
+    }
+
+    private String makeNativeMetaKey(JSONObject p) {
+        long id = p.optLong("id", -1L);
+        String idPart = id >= 0 ? (p.optString("mediaType", "image") + ":" + id) : p.optString("path", p.optString("name", ""));
+        return idPart + "|" + p.optLong("size", 0L) + "|" + p.optLong("dateMs", 0L);
+    }
+
     private void runNativeOriginalSync(String cleanBase, String token, String deviceId, boolean manual) {
         if (origRunning) return;
         origRunning = true;
         try {
+            ensureNativeMetaLoaded();
             JSONObject cfgJson = new JSONObject(getJsonAuthed(cleanBase + "/album/config?t=" + System.currentTimeMillis(), token, 10000));
             if (!cfgJson.optBoolean("ok", false)) return;
             boolean enabled = cfgJson.optBoolean("enabled", false);
@@ -2066,6 +2189,7 @@ public class KeepAliveService extends Service {
             org.json.JSONArray albs = albRes.optJSONArray("albums");
             java.util.Map<String, Integer> countsMap = new java.util.HashMap<>();
             java.util.Map<String, Integer> imgCountsMap = new java.util.HashMap<>();
+            java.util.Map<String, Long> maxDateMap = new java.util.HashMap<>();
             java.util.List<String> allBuckets = new java.util.ArrayList<>();
             if (albs != null) {
                 for (int i = 0; i < albs.length(); i++) {
@@ -2075,6 +2199,7 @@ public class KeepAliveService extends Service {
                         if (!n.isEmpty()) {
                             countsMap.put(n, a.optInt("count", 0));
                             imgCountsMap.put(n, a.optInt("imageCount", a.optInt("count", 0)));
+                            maxDateMap.put(n, a.optLong("maxDateMs", 0L));
                             allBuckets.add(n);
                         }
                     }
@@ -2096,9 +2221,12 @@ public class KeepAliveService extends Service {
             }
 
             int totalTarget = 0;
+            long globalMaxDateMs = 0L;
             for (String b : targetSet) {
                 Integer c = includeVideos ? countsMap.get(b) : imgCountsMap.get(b);
                 if (c != null) totalTarget += c;
+                Long md = maxDateMap.get(b);
+                if (md != null && md > globalMaxDateMs) globalMaxDateMs = md;
             }
             int serverSynced = cfgJson.optInt("syncedCount", 0);
 
@@ -2130,14 +2258,29 @@ public class KeepAliveService extends Service {
             java.util.Collections.sort(sortedTarget);
             String sig = ("all".equals(albumScope) ? "__ALL__" : String.join(",", sortedTarget)) + "|" + syncMode + "|" + includeVideos;
             if (!sig.equals(sp.getString("native_orig_sig", ""))) {
-                sp.edit().putString("native_orig_sig", sig).putInt("native_orig_offset", 0).apply();
+                sp.edit().putString("native_orig_sig", sig).putInt("native_orig_offset", 0).remove("native_orig_done_sig").apply();
             }
 
-            int offset = sp.getInt("native_orig_offset", 0);
+            boolean isFullDone = sig.equals(sp.getString("native_orig_done_sig", ""));
+            long savedLastMaxMs = sp.getLong("native_orig_last_max_ms", 0L);
+            if (!manual && isFullDone) {
+                if (globalMaxDateMs > 0L && globalMaxDateMs <= savedLastMaxMs && serverSynced >= totalTarget) {
+                    return;
+                }
+            }
+
+            int offset = (isFullDone && !manual) ? 0 : sp.getInt("native_orig_offset", 0);
             boolean isDesc = "newest_first".equals(syncMode);
-            long sinceSec = ("new_only".equals(syncMode) && modeAnchorMs > 0) ? (modeAnchorMs / 1000L) : 0L;
+            long sinceSec = 0L;
+            if (isFullDone && !manual && savedLastMaxMs > 0L) {
+                sinceSec = Math.max(0L, (savedLastMaxMs / 1000L) - 5L);
+            } else if ("new_only".equals(syncMode) && modeAnchorMs > 0L) {
+                sinceSec = modeAnchorMs / 1000L;
+            }
             int BATCH = 100;
             int uploadedTotal = 0;
+            boolean metaDirty = false;
+            boolean completedFullPass = false;
 
             while (true) {
                 if (!manual) {
@@ -2148,7 +2291,7 @@ public class KeepAliveService extends Service {
                 com.getcapacitor.JSObject res = AlbumSyncPlugin.listMediaItemsSync(this, targetSet, includeVideos, sinceSec, 0L, isDesc, offset, BATCH);
                 org.json.JSONArray photos = res.optJSONArray("photos");
                 if (photos == null || photos.length() == 0) {
-                    sp.edit().putInt("native_orig_offset", 0).apply();
+                    completedFullPass = true;
                     break;
                 }
                 java.util.List<JSONObject> candPhotos = new java.util.ArrayList<>();
@@ -2157,12 +2300,23 @@ public class KeepAliveService extends Service {
                 for (int i = 0; i < photos.length(); i++) {
                     JSONObject p = photos.optJSONObject(i);
                     if (p == null) continue;
+                    String mk = makeNativeMetaKey(p);
+                    String cachedH = nativeMetaToHash.get(mk);
+                    if (cachedH != null && nativeDoneHashes.contains(cachedH)) {
+                        continue;
+                    }
                     try {
-                        String h = AlbumSyncPlugin.computeSha256Static(this, p.optLong("id", -1L), p.optString("path", ""), p.optString("mediaType", "image"));
+                        String h = (cachedH != null && !cachedH.isEmpty()) ? cachedH : AlbumSyncPlugin.computeSha256Static(this, p.optLong("id", -1L), p.optString("path", ""), p.optString("mediaType", "image"));
                         if (h != null && !h.isEmpty()) {
-                            candPhotos.add(p);
-                            candHashes.add(h);
-                            checkArr.put(h);
+                            if (cachedH == null) {
+                                nativeMetaToHash.put(mk, h);
+                                metaDirty = true;
+                            }
+                            if (!nativeDoneHashes.contains(h)) {
+                                candPhotos.add(p);
+                                candHashes.add(h);
+                                checkArr.put(h);
+                            }
                         }
                     } catch (Exception ignored) {}
                 }
@@ -2189,13 +2343,20 @@ public class KeepAliveService extends Service {
                         }
                         for (int ci = 0; ci < candPhotos.size(); ci++) {
                             String h = candHashes.get(ci);
-                            if (!missSet.contains(h)) continue;
+                            if (!missSet.contains(h)) {
+                                nativeDoneHashes.add(h);
+                                metaDirty = true;
+                                continue;
+                            }
                             if (!manual && ((wifiOnly && !isWifiNow()) || (requireCharging && !isChargingNow()))) {
+                                if (metaDirty) saveNativeMetaCache();
                                 postOrigProgress(cleanBase, token, "paused", "条件不满足，后台原图同步已暂停", serverSynced + uploadedTotal, totalTarget, "", "", 0, getTodayUploadedBytesNative(), dailyLimitMB, syncMode);
                                 return;
                             }
                             try {
                                 if (uploadSingleMediaNative(cleanBase, token, candPhotos.get(ci), h, ci, candPhotos.size(), serverSynced + uploadedTotal, totalTarget, dailyLimitMB, syncMode)) {
+                                    nativeDoneHashes.add(h);
+                                    metaDirty = true;
                                     uploadedTotal++;
                                 }
                             } catch (Exception ignored) {}
@@ -2204,15 +2365,30 @@ public class KeepAliveService extends Service {
                         cConn.disconnect();
                     }
                 }
+                if (metaDirty) {
+                    saveNativeMetaCache();
+                    metaDirty = false;
+                }
                 if (photos.length() < BATCH) {
-                    sp.edit().putInt("native_orig_offset", 0).apply();
+                    completedFullPass = true;
                     break;
                 }
                 offset += photos.length();
-                sp.edit().putInt("native_orig_offset", offset).apply();
+                if (!isFullDone) {
+                    sp.edit().putInt("native_orig_offset", offset).apply();
+                }
                 Thread.sleep(600L);
             }
-            postOrigProgress(cleanBase, token, "idle", "后台原图同步已校验最新（本次新增 " + uploadedTotal + " 项）", serverSynced + uploadedTotal, totalTarget, "", "", 100, getTodayUploadedBytesNative(), dailyLimitMB, syncMode);
+            if (metaDirty) saveNativeMetaCache();
+            if (completedFullPass) {
+                SharedPreferences.Editor ed = sp.edit().putInt("native_orig_offset", 0);
+                if (globalMaxDateMs > 0L) ed.putLong("native_orig_last_max_ms", globalMaxDateMs);
+                if (!isFullDone && sinceSec == 0L) ed.putString("native_orig_done_sig", sig);
+                ed.apply();
+            }
+            if (uploadedTotal > 0 || manual || !isFullDone) {
+                postOrigProgress(cleanBase, token, "idle", "后台原图同步已校验最新（本次新增 " + uploadedTotal + " 项）", serverSynced + uploadedTotal, totalTarget, "", "", 100, getTodayUploadedBytesNative(), dailyLimitMB, syncMode);
+            }
         } catch (Exception ignored) {
         } finally {
             origRunning = false;
@@ -2223,6 +2399,7 @@ public class KeepAliveService extends Service {
         if (origRunning) return;
         origRunning = true;
         try {
+            ensureNativeMetaLoaded();
             java.util.List<JSONObject> todo = new java.util.ArrayList<>();
             if (itemsArr != null) {
                 for (int i = 0; i < itemsArr.length(); i++) {
@@ -2246,17 +2423,27 @@ public class KeepAliveService extends Service {
                 }
             }
             int uploaded = 0;
+            boolean dirty = false;
             for (int i = 0; i < todo.size(); i++) {
                 JSONObject p = todo.get(i);
+                String mk = makeNativeMetaKey(p);
+                String cachedH = nativeMetaToHash.get(mk);
+                if (itemsArr == null && cachedH != null && nativeDoneHashes.contains(cachedH)) {
+                    continue;
+                }
                 try {
-                    String h = AlbumSyncPlugin.computeSha256Static(this, p.optLong("id", -1L), p.optString("path", ""), p.optString("mediaType", "image"));
+                    String h = (cachedH != null && !cachedH.isEmpty()) ? cachedH : AlbumSyncPlugin.computeSha256Static(this, p.optLong("id", -1L), p.optString("path", ""), p.optString("mediaType", "image"));
                     if (h != null && !h.isEmpty()) {
+                        if (cachedH == null) { nativeMetaToHash.put(mk, h); dirty = true; }
                         if (uploadSingleMediaNative(cleanBase, token, p, h, i, todo.size(), uploaded, todo.size(), 0, "selected")) {
+                            nativeDoneHashes.add(h);
+                            dirty = true;
                             uploaded++;
                         }
                     }
                 } catch (Exception ignored) {}
             }
+            if (dirty) saveNativeMetaCache();
             postOrigProgress(cleanBase, token, "idle", "后台点选/目录备份完成（上传 " + uploaded + " 项）", uploaded, todo.size(), bucketName != null ? bucketName : "", "", 100, getTodayUploadedBytesNative(), 0, "selected");
         } catch (Exception ignored) {
         } finally {
