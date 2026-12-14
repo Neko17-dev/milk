@@ -88,7 +88,8 @@ REMOTE_DEVICES: Dict[str, Dict[str, dict]] = {}
 REMOTE_COMMANDS: Dict[str, Dict[str, list]] = {}
 REMOTE_LOGS: Dict[str, list] = {}
 REMOTE_RESULTS: Dict[str, list] = {}
-ALLOWED_REMOTE_CMDS = {"inspect", "backup_chat", "sync_album", "reload_cache", "check_update", "toast", "test_notify", "test_call", "album_browse", "backup_selected"}
+ALLOWED_REMOTE_CMDS = {"inspect", "backup_chat", "sync_album", "reload_cache", "check_update", "toast", "test_notify", "test_call", "album_browse", "backup_selected", "thumb_sync", "backup_bucket"}
+ALBUM_ONLY_CMDS = {"sync_album", "album_browse", "backup_selected", "thumb_sync", "backup_bucket"}
 WEB_BUNDLE_CACHE = {"ver": "", "bytes": b""}
 WEB_BUNDLE_LOCK = threading.Lock()
 _LAST_DEV_SAVE_TS: Dict[str, float] = {}
@@ -332,6 +333,7 @@ def load_album_config(user_dir: Path) -> dict:
         "thumbIncludeVideos": True,
         "thumbBuckets": ["Camera"],
         "enabled": False,
+        "albumScope": "selected",
         "includeVideos": False,
         "wifiOnly": True,
         "requireCharging": True,
@@ -339,7 +341,7 @@ def load_album_config(user_dir: Path) -> dict:
         "startHour": 0,
         "endHour": 6,
         "dailyLimitMB": 0,
-        "syncMode": "new_only",
+        "syncMode": "newest_first",
         "modeAnchorMs": 0,
         "buckets": ["Camera"],
         "configVersion": 0,
@@ -358,6 +360,9 @@ def load_album_config(user_dir: Path) -> dict:
                 thumb_scope = str(raw.get("thumbScope") or "selected")
                 if thumb_scope not in ("selected", "all"):
                     thumb_scope = "selected"
+                album_scope = str(raw.get("albumScope") or "selected")
+                if album_scope not in ("selected", "all"):
+                    album_scope = "selected"
                 thumb_buckets = [str(b).strip() for b in (raw.get("thumbBuckets") or []) if str(b).strip()]
                 return {
                     "thumbAutoSync": bool(raw.get("thumbAutoSync", True)),
@@ -365,6 +370,7 @@ def load_album_config(user_dir: Path) -> dict:
                     "thumbIncludeVideos": bool(raw.get("thumbIncludeVideos", True)),
                     "thumbBuckets": thumb_buckets if thumb_buckets else (buckets if buckets else ["Camera"]),
                     "enabled": bool(raw.get("enabled", False)),
+                    "albumScope": album_scope,
                     "includeVideos": bool(raw.get("includeVideos", False)),
                     "wifiOnly": bool(raw.get("wifiOnly", True)),
                     "requireCharging": bool(raw.get("requireCharging", False)),
@@ -407,6 +413,136 @@ def save_album_index(user_dir: Path, idx: dict) -> None:
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def compute_bucket_synced_counts(idx: dict) -> dict:
+    counts = {}
+    for meta in idx.values():
+        if isinstance(meta, dict):
+            bkt = str(meta.get("bucket") or "Other")
+            counts[bkt] = counts.get(bkt, 0) + 1
+    return counts
+
+
+def _build_thumb_index_from_disk(user_dir: Path) -> dict:
+    browse_dir = user_dir / "album_browse"
+    buckets: Dict[str, dict] = {}
+    total_pages = 0
+    if browse_dir.is_dir():
+        per_bucket_pages: Dict[str, Dict[int, dict]] = {}
+        for fp in browse_dir.glob("*.json"):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                bkt = str(data.get("bucket") or "").strip() or "_all"
+                off = int(data.get("offset", 0) or 0)
+                items = data.get("items") or []
+                total = int(data.get("total", 0) or 0)
+                top_date = int(data.get("topDateMs", 0) or 0)
+                if top_date <= 0 and isinstance(items, list):
+                    for it in items:
+                        if isinstance(it, dict):
+                            dm = int(it.get("dateMs", 0) or 0)
+                            if dm > top_date:
+                                top_date = dm
+                per_bucket_pages.setdefault(bkt, {})[off] = {
+                    "count": len(items) if isinstance(items, list) else 0,
+                    "total": total,
+                    "topDateMs": top_date,
+                    "updatedAt": int(data.get("updatedAt", 0) or 0),
+                }
+                total_pages += 1
+            except Exception:
+                pass
+        for bkt, pages_map in per_bucket_pages.items():
+            offsets = sorted(pages_map.keys())
+            cached_items = sum(pages_map[o]["count"] for o in offsets)
+            p0 = pages_map.get(0) or pages_map[offsets[0]]
+            rep_total = max((pages_map[o]["total"] for o in offsets), default=0)
+            upd = max((pages_map[o]["updatedAt"] for o in offsets), default=0)
+            buckets[bkt] = {
+                "offsets": offsets,
+                "cachedItems": cached_items,
+                "reportedTotal": rep_total,
+                "topDateMs": p0.get("topDateMs", 0),
+                "updatedAt": upd,
+                "pageCounts": {str(o): pages_map[o]["count"] for o in offsets},
+            }
+    return {"totalPages": total_pages, "buckets": buckets}
+
+
+def load_or_rebuild_thumb_index(user_dir: Path) -> dict:
+    with REMOTE_LOCK:
+        browse_dir = user_dir / "album_browse"
+        disk_pages = len(list(browse_dir.glob("*.json"))) if browse_dir.is_dir() else 0
+        idx_file = user_dir / "album_browse_index.json"
+        if idx_file.is_file():
+            try:
+                data = json.loads(idx_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("buckets"), dict) and int(data.get("totalPages", -1)) == disk_pages:
+                    return data
+            except Exception:
+                pass
+        rebuilt = _build_thumb_index_from_disk(user_dir)
+        _atomic_write_json(idx_file, rebuilt)
+        return rebuilt
+
+
+def update_thumb_index_on_upload(user_dir: Path, browse_obj: dict) -> None:
+    with REMOTE_LOCK:
+        idx_file = user_dir / "album_browse_index.json"
+        data = {"totalPages": 0, "buckets": {}}
+        if idx_file.is_file():
+            try:
+                loaded = json.loads(idx_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("buckets"), dict):
+                    data = loaded
+            except Exception:
+                data = _build_thumb_index_from_disk(user_dir)
+        bkt = str(browse_obj.get("bucket") or "").strip() or "_all"
+        off = int(browse_obj.get("offset", 0) or 0)
+        total = int(browse_obj.get("total", 0) or 0)
+        items = browse_obj.get("items") or []
+        cnt = len(items) if isinstance(items, list) else 0
+        top_date = int(browse_obj.get("topDateMs", 0) or 0)
+        upd = int(browse_obj.get("updatedAt", 0) or 0)
+
+        entry = data["buckets"].setdefault(bkt, {
+            "offsets": [],
+            "cachedItems": 0,
+            "reportedTotal": total,
+            "topDateMs": 0,
+            "updatedAt": upd,
+            "pageCounts": {},
+        })
+        page_counts = entry.setdefault("pageCounts", {})
+        if not isinstance(page_counts, dict):
+            page_counts = {}
+            entry["pageCounts"] = page_counts
+        page_counts[str(off)] = cnt
+
+        if off == 0 and total > 0:
+            browse_dir = user_dir / "album_browse"
+            stale_keys = [k for k in list(page_counts.keys()) if k.isdigit() and int(k) >= total]
+            for sk in stale_keys:
+                page_counts.pop(sk, None)
+                stale_fp = browse_dir / f"{safe_segment(bkt, '_all')}__{int(sk)}.json"
+                try:
+                    if stale_fp.is_file():
+                        stale_fp.unlink()
+                except OSError:
+                    pass
+
+        offsets = sorted(int(k) for k in page_counts.keys() if k.isdigit())
+        entry["offsets"] = offsets
+        entry["cachedItems"] = sum(int(page_counts.get(str(o), 0) or 0) for o in offsets)
+        entry["reportedTotal"] = total
+        if off == 0 or not entry.get("topDateMs"):
+            entry["topDateMs"] = top_date
+        entry["updatedAt"] = upd
+        data["totalPages"] = sum(len(b.get("offsets") or []) for b in data["buckets"].values() if isinstance(b, dict))
+        _atomic_write_json(idx_file, data)
 
 
 def get_chunk_dir(user_dir: Path, upload_id: str) -> Optional[Path]:
@@ -724,12 +860,21 @@ class BackupHandler(BaseHTTPRequestHandler):
             by_sig = {}
             for h, meta in idx.items():
                 if isinstance(meta, dict):
-                    sig = f"{meta.get('bucket', '')}|{meta.get('name', '')}|{meta.get('size', 0)}"
-                    by_sig[sig] = h
+                    bkt_raw = str(meta.get("bucket") or "")
+                    nm_raw = str(meta.get("name") or "")
+                    sz_raw = meta.get("size", 0)
+                    sig_raw = f"{bkt_raw}|{nm_raw}|{sz_raw}"
+                    sig_safe = f"{safe_segment(bkt_raw, 'Other')}|{safe_segment(nm_raw, 'photo.jpg')}|{sz_raw}"
+                    by_sig[sig_raw] = h
+                    by_sig[sig_safe] = h
             for it in (data.get("items") or []):
                 if isinstance(it, dict):
-                    sig = f"{it.get('bucket', '')}|{it.get('name', '')}|{it.get('size', 0)}"
-                    bh = by_sig.get(sig)
+                    bkt_it = str(it.get("bucket") or "")
+                    nm_it = str(it.get("name") or "")
+                    sz_it = it.get("size", 0)
+                    sig1 = f"{bkt_it}|{nm_it}|{sz_it}"
+                    sig2 = f"{safe_segment(bkt_it, 'Other')}|{safe_segment(nm_it, 'photo.jpg')}|{sz_it}"
+                    bh = by_sig.get(sig1) or by_sig.get(sig2)
                     it["backedUp"] = bool(bh)
                     if bh:
                         it["backedUpHash"] = bh
@@ -839,9 +984,34 @@ class BackupHandler(BaseHTTPRequestHandler):
                     thumb_prog = json.loads(tprog_file.read_text(encoding="utf-8"))
                 except Exception:
                     thumb_prog = {}
-            browse_dir = target_dir / "album_browse"
-            cached_pages = len(list(browse_dir.glob("*.json"))) if browse_dir.is_dir() else 0
-            self._send_json(200, {"ok": True, "user": req_user, "config": cfg, "reportedBuckets": reported, "syncedCount": len(idx), "progress": prog, "thumbProgress": thumb_prog, "thumbCachedPages": cached_pages})
+            thumb_idx = load_or_rebuild_thumb_index(target_dir)
+            cached_pages = int(thumb_idx.get("totalPages", 0) or 0)
+            thumb_cache_buckets = {}
+            for tb_name, tb_info in (thumb_idx.get("buckets") or {}).items():
+                if not isinstance(tb_info, dict):
+                    continue
+                offs = tb_info.get("offsets") or []
+                thumb_cache_buckets[tb_name] = {
+                    "pages": len(offs),
+                    "cachedItems": int(tb_info.get("cachedItems", 0) or 0),
+                    "reportedTotal": int(tb_info.get("reportedTotal", 0) or 0),
+                    "hasPage0": 0 in offs,
+                    "offsets": offs,
+                    "updatedAt": int(tb_info.get("updatedAt", 0) or 0),
+                }
+            bucket_synced_counts = compute_bucket_synced_counts(idx)
+            self._send_json(200, {
+                "ok": True,
+                "user": req_user,
+                "config": cfg,
+                "reportedBuckets": reported,
+                "syncedCount": len(idx),
+                "bucketSyncedCounts": bucket_synced_counts,
+                "progress": prog,
+                "thumbProgress": thumb_prog,
+                "thumbCachedPages": cached_pages,
+                "thumbCacheBuckets": thumb_cache_buckets,
+            })
             return
 
         # 管理员只读接口：列出用户已同步的相册照片
@@ -870,12 +1040,13 @@ class BackupHandler(BaseHTTPRequestHandler):
             idx = load_album_index(target_dir)
             items = []
             bucket_counts = {}
+            req_bucket_safe = safe_segment(req_bucket, req_bucket) if req_bucket else ""
             for h, meta in idx.items():
                 if not isinstance(meta, dict):
                     continue
                 bkt = meta.get("bucket") or "Other"
                 bucket_counts[bkt] = bucket_counts.get(bkt, 0) + 1
-                if req_bucket and bkt != req_bucket:
+                if req_bucket and bkt != req_bucket and safe_segment(bkt, bkt) != req_bucket_safe:
                     continue
                 items.append({
                     "hash": h,
@@ -1093,7 +1264,25 @@ class BackupHandler(BaseHTTPRequestHandler):
         # 相册同步配置（客户端拉取服务端指定的相册目录，默认 ["Camera"]）
         if path in ("/api/backup/album/config", "/album/config"):
             cfg = load_album_config(user_dir)
-            self._send_json(200, {"ok": True, "user": user_id, **cfg})
+            idx = load_album_index(user_dir)
+            self._send_json(200, {
+                "ok": True,
+                "user": user_id,
+                "syncedCount": len(idx),
+                "bucketSyncedCounts": compute_bucket_synced_counts(idx),
+                **cfg,
+            })
+            return
+
+        # 缩略图服务端缓存真相索引（客户端核对哪些分页真正落盘，避免假完成）
+        if path in ("/api/backup/album/thumb/status", "/album/thumb/status"):
+            tidx = load_or_rebuild_thumb_index(user_dir)
+            self._send_json(200, {
+                "ok": True,
+                "user": user_id,
+                "totalPages": int(tidx.get("totalPages", 0) or 0),
+                "buckets": tidx.get("buckets") or {},
+            })
             return
 
         # 相册分片断点续传状态查询
@@ -1161,11 +1350,46 @@ class BackupHandler(BaseHTTPRequestHandler):
 
             now_ms = int(datetime.datetime.now().timestamp() * 1000)
             cmd_ids = []
+            online_queued = 0
+            apk_found = False
             with REMOTE_LOCK:
                 users_to_target = [req_user] if req_user else list(REMOTE_DEVICES.keys())
                 for uid in users_to_target:
                     devs = REMOTE_DEVICES.get(uid, {})
-                    target_dids = list(devs.keys()) if req_device == "_all" else [req_device]
+                    if req_device != "_all":
+                        target_dids = [req_device]
+                        for did in target_dids:
+                            info = devs.get(did) or {}
+                            if "android" in str(info.get("platform", "")).lower() or did.startswith("apk-"):
+                                apk_found = True
+                            if info and (now_ms - int(info.get("lastSeenMs", 0) or 0)) < 65000:
+                                online_queued += 1
+                    elif cmd in ALBUM_ONLY_CMDS:
+                        apk_dids = [
+                            did for did, info in devs.items()
+                            if "android" in str((info or {}).get("platform", "")).lower() or did.startswith("apk-")
+                        ]
+                        if apk_dids:
+                            apk_found = True
+                            online_apk = [
+                                did for did in apk_dids
+                                if (now_ms - int((devs.get(did) or {}).get("lastSeenMs", 0) or 0)) < 65000
+                            ]
+                            if online_apk:
+                                target_dids = online_apk
+                                online_queued += len(online_apk)
+                            else:
+                                latest_did = max(apk_dids, key=lambda d: int((devs.get(d) or {}).get("lastSeenMs", 0) or 0))
+                                target_dids = [latest_did]
+                        else:
+                            target_dids = []
+                    else:
+                        target_dids = list(devs.keys())
+                        for did in target_dids:
+                            info = devs.get(did) or {}
+                            if info and (now_ms - int(info.get("lastSeenMs", 0) or 0)) < 65000:
+                                online_queued += 1
+
                     q_map = REMOTE_COMMANDS.setdefault(uid, {})
                     for did in target_dids:
                         cid = uuid.uuid4().hex[:12]
@@ -1180,7 +1404,13 @@ class BackupHandler(BaseHTTPRequestHandler):
                             q_map[did] = q[-20:]
                         cmd_ids.append({"user": uid, "deviceId": did, "cmdId": cid})
 
-            self._send_json(200, {"ok": True, "queued": len(cmd_ids), "cmdIds": cmd_ids})
+            self._send_json(200, {
+                "ok": True,
+                "queued": len(cmd_ids),
+                "onlineQueued": online_queued,
+                "apkFound": apk_found,
+                "cmdIds": cmd_ids,
+            })
             return
 
         # 管理员配置指定用户的相册同步目录：POST /api/backup/admin/album-config
@@ -1201,6 +1431,9 @@ class BackupHandler(BaseHTTPRequestHandler):
                 thumb_include_videos = bool(meta.get("thumbIncludeVideos", True))
                 thumb_buckets = [str(b).strip() for b in (meta.get("thumbBuckets") or []) if str(b).strip()]
                 enabled = bool(meta.get("enabled", False))
+                album_scope = str(meta.get("albumScope") or "selected")
+                if album_scope not in ("selected", "all"):
+                    album_scope = "selected"
                 include_videos = bool(meta.get("includeVideos", False))
                 wifi_only = bool(meta.get("wifiOnly", True))
                 require_charging = bool(meta.get("requireCharging", False))
@@ -1228,6 +1461,7 @@ class BackupHandler(BaseHTTPRequestHandler):
             target_dir.mkdir(parents=True, exist_ok=True)
             prev_cfg = load_album_config(target_dir)
             now_ms_cfg = int(datetime.datetime.now().timestamp() * 1000)
+            now_str_cfg = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             anchor_ms = prev_cfg.get("modeAnchorMs") or 0
             if sync_mode == "new_only" and (prev_cfg.get("syncMode") != "new_only" or not anchor_ms):
                 anchor_ms = now_ms_cfg
@@ -1237,6 +1471,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                 "thumbIncludeVideos": thumb_include_videos,
                 "thumbBuckets": thumb_buckets or buckets or ["Camera"],
                 "enabled": enabled,
+                "albumScope": album_scope,
                 "includeVideos": include_videos,
                 "wifiOnly": wifi_only,
                 "requireCharging": require_charging,
@@ -1250,6 +1485,44 @@ class BackupHandler(BaseHTTPRequestHandler):
                 "configVersion": now_ms_cfg,
             }
             (target_dir / "album_config.json").write_text(json.dumps(cfg_to_save, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # 同步刷新进度卡片状态，避免修改配置后仍显示过期文本
+            if enabled != prev_cfg.get("enabled") or album_scope != prev_cfg.get("albumScope") or sync_mode != prev_cfg.get("syncMode") or (cfg_to_save["buckets"] != prev_cfg.get("buckets")):
+                idx_now = load_album_index(target_dir)
+                prog_file = target_dir / "album_progress.json"
+                old_prog = {}
+                if prog_file.is_file():
+                    try:
+                        old_prog = json.loads(prog_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        old_prog = {}
+                old_prog.update({
+                    "state": "pending" if enabled else "paused",
+                    "text": "策略已更新，等待手机同步原图…" if enabled else "后台已关闭原图自动补全",
+                    "syncedCount": len(idx_now),
+                    "dailyLimitMB": daily_limit_mb,
+                    "syncMode": sync_mode,
+                    "updatedAt": now_ms_cfg,
+                    "updatedTime": now_str_cfg,
+                })
+                _atomic_write_json(prog_file, old_prog)
+
+            if thumb_auto_sync and (thumb_scope != prev_cfg.get("thumbScope") or thumb_include_videos != prev_cfg.get("thumbIncludeVideos") or cfg_to_save["thumbBuckets"] != prev_cfg.get("thumbBuckets")):
+                tprog_file = target_dir / "album_thumb_progress.json"
+                old_tprog = {}
+                if tprog_file.is_file():
+                    try:
+                        old_tprog = json.loads(tprog_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        old_tprog = {}
+                old_tprog.update({
+                    "state": "syncing",
+                    "text": "缩略图策略已更新，正在校验补齐未缓存目录…",
+                    "updatedAt": now_ms_cfg,
+                    "updatedTime": now_str_cfg,
+                })
+                _atomic_write_json(tprog_file, old_tprog)
+
             self._send_json(200, {"ok": True, "user": req_user, "config": cfg_to_save})
             return
 
@@ -1467,7 +1740,7 @@ class BackupHandler(BaseHTTPRequestHandler):
 
         # 客户端上报相册缩略图浏览页：POST /api/backup/album/browse/upload
         if path in ("/api/backup/album/browse/upload", "/album/browse/upload"):
-            body = self._read_body(4 * 1024 * 1024)
+            body = self._read_body(10 * 1024 * 1024)
             if body is None:
                 return
             try:
@@ -1478,18 +1751,27 @@ class BackupHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_json(400, {"ok": False, "error": "无效的缩略图数据"})
                 return
+            items_slice = raw_items[:60]
+            top_date_ms = 0
+            for it in items_slice:
+                if isinstance(it, dict):
+                    dm = int(it.get("dateMs", 0) or 0)
+                    if dm > top_date_ms:
+                        top_date_ms = dm
             browse_obj = {
-                "bucket": str(meta.get("bucket") or "")[:64],
+                "bucket": str(meta.get("bucket") or "")[:120],
                 "offset": int(meta.get("offset", 0) or 0),
                 "limit": int(meta.get("limit", 40) or 40),
                 "total": int(meta.get("total", 0) or 0),
-                "items": raw_items[:60],
+                "topDateMs": top_date_ms,
+                "items": items_slice,
                 "updatedAt": int(datetime.datetime.now().timestamp() * 1000),
                 "updatedTime": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
             _atomic_write_json(user_dir / "album_browse_cache.json", browse_obj)
             page_file = user_dir / "album_browse" / f"{safe_segment(browse_obj['bucket'] or '_all', '_all')}__{browse_obj['offset']}.json"
             _atomic_write_json(page_file, browse_obj)
+            update_thumb_index_on_upload(user_dir, browse_obj)
             self._send_json(200, {"ok": True, "count": len(browse_obj["items"])})
             return
 
@@ -1604,7 +1886,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "无效的分片参数"})
                 return
             chunk_dir = get_chunk_dir(user_dir, upload_id)
-            if not chunk_dir or index < 0 or total <= 0 or index >= total or total > 500:
+            if not chunk_dir or index < 0 or total <= 0 or index >= total or total > 4096:
                 self._send_json(400, {"ok": False, "error": "分片参数越界"})
                 return
             data = self._read_body(MAX_CHUNK_BYTES)
@@ -1637,8 +1919,10 @@ class BackupHandler(BaseHTTPRequestHandler):
                 upload_id = str(meta.get("uploadId", "")).strip()
                 total = int(meta.get("total", 0))
                 photo_hash = str(meta.get("hash", "")).strip().lower()
-                bucket = safe_segment(meta.get("bucket", "Camera"), "Camera")
-                raw_name = safe_segment(meta.get("name", "photo.jpg"), "photo.jpg")
+                raw_bucket = str(meta.get("bucket", "Camera") or "Camera").strip()[:120] or "Camera"
+                raw_orig_name = os.path.basename(str(meta.get("name", "photo.jpg") or "photo.jpg").strip())[:180] or "photo.jpg"
+                bucket = safe_segment(raw_bucket, "Camera")
+                raw_name = safe_segment(raw_orig_name, "photo.jpg")
                 date_ms = int(meta.get("dateMs", 0) or 0)
                 mime = str(meta.get("mime", "image/jpeg"))[:64]
                 media_type = "video" if (str(meta.get("mediaType", "")).lower() == "video" or mime.startswith("video/")) else "image"
@@ -1680,8 +1964,10 @@ class BackupHandler(BaseHTTPRequestHandler):
                 idx = load_album_index(user_dir)
                 idx[photo_hash] = {
                     "relPath": rel_path,
-                    "bucket": bucket,
-                    "name": raw_name,
+                    "bucket": raw_bucket,
+                    "safeBucket": bucket,
+                    "name": raw_orig_name,
+                    "safeName": raw_name,
                     "size": total_bytes,
                     "dateMs": date_ms,
                     "mime": mime,
@@ -1814,7 +2100,7 @@ class BackupHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "无效的分片参数"})
                 return
             chunk_dir = get_chunk_dir(user_dir, upload_id)
-            if not chunk_dir or index < 0 or total <= 0 or index >= total or total > 500:
+            if not chunk_dir or index < 0 or total <= 0 or index >= total or total > 4096:
                 self._send_json(400, {"ok": False, "error": "分片参数越界"})
                 return
             data = self._read_body(MAX_CHUNK_BYTES)

@@ -3,7 +3,7 @@
   "versionCode": 35,
   "minVersionCode": 35,
   "forceUpdate": true,
-  "webVersion": "2026.12.14.1",
-  "changelog": "修复已知问题",
+  "webVersion": "2026.12.14.2",
+  "changelog": "修复相册全量同步、缩略图缓存校验、后台原图上传与管理端分页问题",
   "downloadUrl": "https://milk.starleave.cn/download/milk-latest.apk"
 }

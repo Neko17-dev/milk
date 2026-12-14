@@ -1156,9 +1156,12 @@
         } catch (e) {}
     }
 
-    async function loadAlbumManager(filterBucket, subTab) {
+    async function loadAlbumManager(filterBucket, subTab, backedPage) {
         stopRemotePolling();
         if (subTab) activeAlbumSub = subTab;
+        var curBackedPage = Math.max(1, parseInt(backedPage || 1, 10) || 1);
+        var backedPageLimit = 90;
+        var backedOffset = (curBackedPage - 1) * backedPageLimit;
         setPrimaryTabUI('album');
         var uid = activeUserId || (usersData[0] && usersData[0].id) || 'default';
         activeUserId = uid;
@@ -1172,10 +1175,12 @@
         try {
             var cfgData = await apiGetJson('/api/backup/admin/album-config?user=' + encodeURIComponent(uid));
             var photoData = await apiGetJson('/api/backup/admin/photos?user=' + encodeURIComponent(uid)
-                + (filterBucket ? ('&bucket=' + encodeURIComponent(filterBucket)) : '') + '&limit=90');
+                + (filterBucket ? ('&bucket=' + encodeURIComponent(filterBucket)) : '')
+                + '&offset=' + backedOffset + '&limit=' + backedPageLimit);
 
-            var cfg = cfgData.config || { thumbAutoSync: true, thumbIncludeVideos: true, thumbBuckets: ['Camera'], enabled: false, includeVideos: false, wifiOnly: true, requireCharging: true, timeWindowEnabled: true, startHour: 0, endHour: 6, buckets: ['Camera'] };
+            var cfg = cfgData.config || { thumbAutoSync: true, thumbIncludeVideos: true, thumbBuckets: ['Camera'], enabled: false, albumScope: 'selected', includeVideos: false, wifiOnly: true, requireCharging: false, timeWindowEnabled: false, startHour: 0, endHour: 6, syncMode: 'newest_first', buckets: ['Camera'] };
             var reported = Array.isArray(cfgData.reportedBuckets) ? cfgData.reportedBuckets : [];
+            var thumbCacheBuckets = (cfgData.thumbCacheBuckets && typeof cfgData.thumbCacheBuckets === 'object') ? cfgData.thumbCacheBuckets : {};
             var selectedSet = new Set(Array.isArray(cfg.buckets) ? cfg.buckets : ['Camera']);
             var thumbSelectedSet = new Set(Array.isArray(cfg.thumbBuckets) && cfg.thumbBuckets.length ? cfg.thumbBuckets : Array.from(selectedSet));
             // 合并已勾选与手机上报的目录
@@ -1194,12 +1199,16 @@
                 { key: 'backed', label: '🖼️ 已备份原图与视频 (' + (cfgData.syncedCount || 0) + ')' },
                 { key: 'policy', label: '⚙️ 同步策略与目录' }
             ], activeAlbumSub, function (k) {
-                loadAlbumManager('', k);
+                loadAlbumManager('', k, 1);
             });
 
             var cfgCard = document.createElement('div');
             cfgCard.className = 'album-cfg-card';
             cfgCard.innerHTML = ''
+                + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">'
+                +   '<span style="font-size:12px;color:var(--text-dim)">💡 快捷配置：如需把手机里所有历史照片和视频完整备份，可点右侧一键预设后保存</span>'
+                +   '<button id="alb-preset-full" class="btn btn-primary" style="padding:5px 11px;font-size:12px">🚀 一键预设：Wi-Fi 全量备份全部相册（含历史原图+视频）</button>'
+                + '</div>'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">'
                 +   '<div style="font-size:13px;font-weight:600">第一层 · 常态缩略图索引</div>'
                 +   '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--text)">'
@@ -1211,20 +1220,27 @@
                 +     '<label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="alb-thumb-vid-chk"> 包含视频缩略图</label>'
                 +   '</div>'
                 + '</div>'
-                + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:6px">'
-                +   '<input id="alb-thumb-filter-input" class="input" style="width:180px;padding:5px 10px;font-size:12px" placeholder="过滤第一层缩略图目录…">'
-                +   '<button id="alb-thumb-sel-all" class="btn" style="padding:5px 10px;font-size:12px">全选全部</button>'
-                +   '<button id="alb-thumb-sel-none" class="btn" style="padding:5px 10px;font-size:12px">清空勾选</button>'
+                + '<div id="alb-thumb-all-hint" style="display:none;font-size:12px;color:#3bc8a4;padding:8px 10px;background:rgba(59,200,164,0.08);border:1px solid rgba(59,200,164,0.25);border-radius:8px;margin-bottom:10px">已覆盖手机全部相册目录（共 ' + allNames.length + ' 个目录，包含未来新增目录）</div>'
+                + '<div id="alb-thumb-dir-wrap">'
+                +   '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:6px">'
+                +     '<input id="alb-thumb-filter-input" class="input" style="width:180px;padding:5px 10px;font-size:12px" placeholder="过滤第一层缩略图目录…">'
+                +     '<button id="alb-thumb-sel-all" class="btn" style="padding:5px 10px;font-size:12px">全选全部</button>'
+                +     '<button id="alb-thumb-sel-none" class="btn" style="padding:5px 10px;font-size:12px">清空勾选</button>'
+                +   '</div>'
+                +   '<div class="album-chips" id="alb-thumb-chips-box" style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)"></div>'
                 + '</div>'
-                + '<div class="album-chips" id="alb-thumb-chips-box" style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)"></div>'
                 + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">'
                 +   '<div style="font-size:13px;font-weight:600">第二层 · 原图/视频自动兜底（勾选下发随时可用）</div>'
                 +   '<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--text-dim)">'
-                +     '<label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="alb-en-chk"> 开启自动补全</label>'
+                +     '<label style="display:flex;align-items:center;gap:5px;cursor:pointer;color:var(--text)"><input type="checkbox" id="alb-en-chk"> 开启自动补全</label>'
+                +     '<select id="alb-album-scope" style="padding:3px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font-size:12px;">'
+                +       '<option value="selected">仅同步下方勾选目录</option>'
+                +       '<option value="all">同步全部相册目录</option>'
+                +     '</select>'
                 +     '<select id="alb-mode-sel" style="padding:3px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font-size:12px;">'
-                +       '<option value="new_only">仅同步新增（跳过历史旧图）</option>'
-                +       '<option value="newest_first">从最新往回同步（优先近照）</option>'
+                +       '<option value="newest_first">从最新往回同步（优先近照，全量补齐）</option>'
                 +       '<option value="oldest_first">从最老到最新（完整归档）</option>'
+                +       '<option value="new_only">⚠️ 仅同步新增（跳过手机已有历史旧图）</option>'
                 +     '</select>'
                 +     '<label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="alb-wifi-chk"> 仅 Wi-Fi 上传</label>'
                 +     '<label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="alb-charge-chk"> 仅充电时上传</label>'
@@ -1243,42 +1259,113 @@
                 +     '</span>'
                 +   '</div>'
                 + '</div>'
-                + '<div style="font-size:12px;color:var(--text-dim);margin-top:6px">'
-                +   (reported.length ? '以下为第二层（原图/视频自动补全）目标目录：' : 'App 连接后会自动上报手机相册目录，也可手动添加目录名：')
+                + '<div id="alb-orig-all-hint" style="display:none;font-size:12px;color:#3bc8a4;padding:8px 10px;background:rgba(59,200,164,0.08);border:1px solid rgba(59,200,164,0.25);border-radius:8px;margin-top:8px">第二层已覆盖手机全部相册目录（共 ' + allNames.length + ' 个目录）</div>'
+                + '<div id="alb-orig-dir-wrap">'
+                +   '<div style="font-size:12px;color:var(--text-dim);margin-top:6px">'
+                +     (reported.length ? '以下为第二层（原图/视频自动补全）目标目录：' : 'App 连接后会自动上报手机相册目录，也可手动添加目录名：')
+                +   '</div>'
+                +   '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">'
+                +     '<input id="alb-filter-input" class="input" style="width:180px;padding:5px 10px;font-size:12px" placeholder="搜索过滤目录名…">'
+                +     '<button id="alb-sel-all" class="btn" style="padding:5px 10px;font-size:12px">全选全部</button>'
+                +     '<button id="alb-sel-none" class="btn" style="padding:5px 10px;font-size:12px">清空勾选</button>'
+                +   '</div>'
+                +   '<div class="album-chips" id="alb-chips-box"></div>'
                 + '</div>'
-                + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">'
-                +   '<input id="alb-filter-input" class="input" style="width:180px;padding:5px 10px;font-size:12px" placeholder="搜索过滤目录名…">'
-                +   '<button id="alb-sel-all" class="btn" style="padding:5px 10px;font-size:12px">全选全部</button>'
-                +   '<button id="alb-sel-none" class="btn" style="padding:5px 10px;font-size:12px">清空勾选</button>'
-                + '</div>'
-                + '<div class="album-chips" id="alb-chips-box"></div>'
-                + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+                + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">'
                 +   '<input id="alb-custom-input" class="input" style="width:220px;padding:7px 10px;font-size:12px" placeholder="手动添加目录名，如 Camera">'
                 +   '<button id="alb-add-btn" class="btn" style="padding:7px 12px;font-size:12px">添加目录</button>'
+                +   '<span id="alb-dirty-hint" style="font-size:12px;color:#f59e0b;display:none">有未保存更改</span>'
                 +   '<button id="alb-save-btn" class="btn btn-primary" style="padding:7px 14px;font-size:12px;margin-left:auto">保存策略与目录</button>'
                 + '</div>';
             if (activeAlbumSub === 'policy') box.appendChild(cfgCard);
 
             // 实时同步进度卡片（在在线挑图 & 同步策略下均显示）
-            var prog = cfgData.progress || {};
-            var totalTarget = 0;
-            allNames.forEach(function (it) { if (selectedSet.has(it.name) && it.count) totalTarget += it.count; });
-            var progTotal = prog.totalTargetCount || totalTarget || 0;
-            var progSynced = (typeof prog.syncedCount === 'number' && prog.syncedCount > 0) ? prog.syncedCount : (cfgData.syncedCount || 0);
-            var pct = progTotal > 0 ? Math.min(100, Math.round(progSynced * 100 / progTotal)) : 0;
-            var todayMb = ((prog.todayBytes || 0) / 1048576).toFixed(1);
-            var limitStr = (prog.dailyLimitMB || cfg.dailyLimitMB) ? (' / ' + (prog.dailyLimitMB || cfg.dailyLimitMB) + ' MB') : '（不限）';
             var progCard = document.createElement('div');
             progCard.className = 'album-cfg-card';
             progCard.id = 'alb-progress-card';
-            progCard.innerHTML = ''
-                + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;margin-bottom:6px">'
-                +   '<span><b>同步进度：</b>' + (prog.text || '等待手机同步回报') + '</span>'
-                +   '<span class="item-sub">' + progSynced + ' / ' + (progTotal || '?') + ' 张 (' + pct + '%) · 今日 ' + todayMb + ' MB' + limitStr + (prog.updatedTime ? (' · ' + prog.updatedTime) : '') + '</span>'
-                + '</div>'
-                + '<div style="height:8px;background:var(--bg);border-radius:999px;overflow:hidden;border:1px solid var(--border)">'
-                +   '<div style="height:100%;width:' + pct + '%;background:var(--accent);transition:width 0.3s ease;"></div>'
-                + '</div>';
+            function renderProgInner(freshCfgData) {
+                var fCfg = (freshCfgData && freshCfgData.config) || cfg;
+                var prog = (freshCfgData && freshCfgData.progress) || {};
+                var totalTarget = 0;
+                if (fCfg.albumScope === 'all') {
+                    allNames.forEach(function (it) { if (it.count) totalTarget += it.count; });
+                } else {
+                    var fSet = new Set(Array.isArray(fCfg.buckets) ? fCfg.buckets : []);
+                    allNames.forEach(function (it) { if (fSet.has(it.name) && it.count) totalTarget += it.count; });
+                }
+                var progTotal = prog.totalTargetCount || totalTarget || 0;
+                var srvSynced = (freshCfgData && typeof freshCfgData.syncedCount === 'number') ? freshCfgData.syncedCount : (cfgData.syncedCount || 0);
+                var progSynced = Math.max(srvSynced, (typeof prog.syncedCount === 'number') ? prog.syncedCount : 0);
+                var pct = progTotal > 0 ? Math.min(100, Math.round(progSynced * 100 / progTotal)) : 0;
+                var todayMb = ((prog.todayBytes || 0) / 1048576).toFixed(1);
+                var limitStr = (prog.dailyLimitMB || fCfg.dailyLimitMB) ? (' / ' + (prog.dailyLimitMB || fCfg.dailyLimitMB) + ' MB') : '（不限）';
+                var statusLabel = prog.text || (fCfg.enabled ? '等待手机同步回报' : '后台已关闭原图自动补全');
+                progCard.innerHTML = ''
+                    + '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:13px;margin-bottom:6px">'
+                    +   '<span><b>同步进度：</b>' + statusLabel + '</span>'
+                    +   '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+                    +     '<span class="item-sub">' + progSynced + ' / ' + (progTotal || '?') + ' 张 (' + pct + '%) · 今日 ' + todayMb + ' MB' + limitStr + (prog.updatedTime ? (' · ' + prog.updatedTime) : '') + '</span>'
+                    +     '<button type="button" id="alb-now-sync-btn" class="btn" style="padding:3px 9px;font-size:11px">⚡ 立即同步原图</button>'
+                    +     (!fCfg.enabled ? '<button type="button" id="alb-quick-enable-btn" class="btn btn-primary" style="padding:3px 9px;font-size:11px">🚀 一键开启全量原图备份</button>' : '')
+                    +   '</div>'
+                    + '</div>'
+                    + '<div style="height:8px;background:var(--bg);border-radius:999px;overflow:hidden;border:1px solid var(--border)">'
+                    +   '<div style="height:100%;width:' + pct + '%;background:var(--accent);transition:width 0.3s ease;"></div>'
+                    + '</div>';
+                var nowBtn = progCard.querySelector('#alb-now-sync-btn');
+                if (nowBtn) {
+                    nowBtn.addEventListener('click', async function () {
+                        nowBtn.disabled = true;
+                        nowBtn.textContent = '已下发…';
+                        try {
+                            var r = await sendRemoteCmd(uid, '_all', 'sync_album', {});
+                            $('viewer-meta').textContent = r.onlineQueued ? '已向在线手机下发「立即同步原图」指令' : '指令已排队（当前手机离线，上线后自动开始同步）';
+                        } catch (e) {
+                            alert('下发失败：' + (e.message || e));
+                        } finally {
+                            setTimeout(function () { nowBtn.disabled = false; nowBtn.textContent = '⚡ 立即同步原图'; }, 2000);
+                        }
+                    });
+                }
+                var qBtn = progCard.querySelector('#alb-quick-enable-btn');
+                if (qBtn) {
+                    qBtn.addEventListener('click', async function () {
+                        if (!confirm('将开启第二层自动补全：Wi-Fi 下全量备份全部相册目录（含历史原图+视频，不限充电与时间段），确认开启并立即开始同步？')) return;
+                        qBtn.disabled = true;
+                        try {
+                            var resp = await fetch('/api/backup/admin/album-config', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
+                                body: JSON.stringify({
+                                    user: uid,
+                                    thumbAutoSync: true,
+                                    thumbScope: fCfg.thumbScope || 'all',
+                                    thumbIncludeVideos: true,
+                                    thumbBuckets: fCfg.thumbBuckets || Array.from(thumbSelectedSet),
+                                    enabled: true,
+                                    albumScope: 'all',
+                                    includeVideos: true,
+                                    syncMode: 'newest_first',
+                                    wifiOnly: true,
+                                    requireCharging: false,
+                                    timeWindowEnabled: false,
+                                    startHour: 0,
+                                    endHour: 6,
+                                    dailyLimitMB: 0,
+                                    buckets: Array.from(selectedSet)
+                                })
+                            });
+                            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                            await sendRemoteCmd(uid, '_all', 'sync_album', {}).catch(function () {});
+                            loadAlbumManager('', activeAlbumSub, 1);
+                        } catch (e) {
+                            alert('开启失败：' + (e.message || e));
+                            qBtn.disabled = false;
+                        }
+                    });
+                }
+            }
+            renderProgInner(cfgData);
             if (activeAlbumSub !== 'backed') box.appendChild(progCard);
 
             // 缩略图全量索引进度条（在在线挑图显示）
@@ -1303,11 +1390,25 @@
             renderThumbProgInner(tProg, tPages);
             if (activeAlbumSub === 'pick') {
                 box.appendChild(thumbProgCard);
+            }
+            var lastKnownSyncedCount = cfgData.syncedCount || 0;
+            if (activeAlbumSub === 'pick' || activeAlbumSub === 'policy') {
                 remoteAutoTimer = setInterval(async function () {
-                    if (activePrimaryTab !== 'album' || activeAlbumSub !== 'pick') return;
+                    if (activePrimaryTab !== 'album' || (activeAlbumSub !== 'pick' && activeAlbumSub !== 'policy')) return;
                     try {
                         var fresh = await apiGetJson('/api/backup/admin/album-config?user=' + encodeURIComponent(uid));
-                        renderThumbProgInner(fresh.thumbProgress || {}, fresh.thumbCachedPages || 0);
+                        renderProgInner(fresh);
+                        if (activeAlbumSub === 'pick') {
+                            renderThumbProgInner(fresh.thumbProgress || {}, fresh.thumbCachedPages || 0);
+                        }
+                        var backedSubTab = box.querySelectorAll('.sub-tabs .sub-tab')[1];
+                        if (backedSubTab && typeof fresh.syncedCount === 'number') {
+                            backedSubTab.textContent = '🖼️ 已备份原图与视频 (' + fresh.syncedCount + ')';
+                            if (activeAlbumSub === 'pick' && fresh.syncedCount > lastKnownSyncedCount) {
+                                lastKnownSyncedCount = fresh.syncedCount;
+                                renderBrowseCache(browseSel.value, browseOffset).catch(function () {});
+                            }
+                        }
                     } catch (e) {}
                 }, 5000);
             }
@@ -1326,7 +1427,8 @@
                 +     '<button id="alb-browse-fetch" class="btn btn-primary" style="padding:5px 12px;font-size:12px">拉取预览</button>'
                 +     '<button id="alb-browse-prev" class="btn" style="padding:5px 10px;font-size:12px">上一页</button>'
                 +     '<button id="alb-browse-next" class="btn" style="padding:5px 10px;font-size:12px">下一页</button>'
-                +     '<button id="alb-browse-selall" class="btn" style="padding:5px 10px;font-size:12px">全选未备份</button>'
+                +     '<button id="alb-browse-selall" class="btn" style="padding:5px 10px;font-size:12px">全选本页未备份</button>'
+                +     '<button id="alb-browse-backup-bucket" class="btn" style="padding:5px 10px;font-size:12px">📦 备份本目录全部</button>'
                 +     '<button id="alb-browse-backup" class="btn btn-primary" style="padding:5px 12px;font-size:12px">备份所选 (0)</button>'
                 +   '</div>'
                 + '</div>'
@@ -1335,12 +1437,23 @@
             if (activeAlbumSub === 'pick') box.appendChild(browseCard);
 
             var browseSel = browseCard.querySelector('#alb-browse-bucket');
+            var firstCachedBucket = '';
             (allNames.length ? allNames : [{ name: 'Camera', count: null }]).forEach(function (it) {
                 var opt = document.createElement('option');
                 opt.value = it.name;
-                opt.textContent = it.name + (it.count !== null ? (' (' + it.count + ')') : '');
+                var tc = thumbCacheBuckets[it.name];
+                var cacheTag = '';
+                if (tc && tc.pages > 0) {
+                    if (!firstCachedBucket) firstCachedBucket = it.name;
+                    var estPages = it.count ? Math.ceil(it.count / 40) : tc.pages;
+                    cacheTag = (tc.pages >= estPages && it.count) ? ' · 已缓存' : (' · 缓存' + tc.pages + '/' + estPages + '页');
+                } else {
+                    cacheTag = ' · 待缓存';
+                }
+                opt.textContent = it.name + (it.count !== null ? (' (' + it.count + cacheTag + ')') : '');
                 browseSel.appendChild(opt);
             });
+            if (firstCachedBucket) browseSel.value = firstCachedBucket;
             var browseOffset = 0;
             var browseSelectedMap = {};
             var browseItemsCache = [];
@@ -1351,8 +1464,10 @@
             }
 
             async function renderBrowseCache(reqBucket, reqOffset) {
-                var qUrl = '/api/backup/admin/album/browse?user=' + encodeURIComponent(uid);
-                if (reqBucket) qUrl += '&bucket=' + encodeURIComponent(reqBucket) + '&offset=' + encodeURIComponent(String(reqOffset || 0));
+                var targetB = reqBucket || browseSel.value || 'Camera';
+                var targetOff = Math.max(0, Number(reqOffset) || 0);
+                var qUrl = '/api/backup/admin/album/browse?user=' + encodeURIComponent(uid)
+                    + '&bucket=' + encodeURIComponent(targetB) + '&offset=' + encodeURIComponent(String(targetOff));
                 var bData = await apiGetJson(qUrl);
                 var br = bData.browse || {};
                 var items = Array.isArray(br.items) ? br.items : [];
@@ -1363,16 +1478,16 @@
                 var bGrid = browseCard.querySelector('#alb-browse-grid');
                 bGrid.innerHTML = '';
                 if (!items.length) {
-                    bStatus.textContent = '该目录此页暂未缓存缩略图，请点击「拉取预览」（拉取后将永久缓存在服务器）';
+                    bStatus.textContent = '目录「' + targetB + '」第 ' + (Math.floor(targetOff / 40) + 1) + ' 页暂未缓存缩略图，可点击「拉取预览」实时向手机拉取';
                     return false;
                 }
-                browseOffset = Number(br.offset) || 0;
+                browseOffset = Number(br.offset) || targetOff;
                 if (br.bucket && browseSel.value !== br.bucket) {
                     for (var oi = 0; oi < browseSel.options.length; oi++) {
                         if (browseSel.options[oi].value === br.bucket) { browseSel.value = br.bucket; break; }
                     }
                 }
-                bStatus.textContent = '目录: ' + (br.bucket || '全部') + ' · 第 ' + (Math.floor(browseOffset / 40) + 1) + ' 页（共 ' + (br.total || items.length) + ' 张）· 服务器缓存于 ' + (br.updatedTime || '-');
+                bStatus.textContent = '目录: ' + (br.bucket || targetB) + ' · 第 ' + (Math.floor(browseOffset / 40) + 1) + ' 页（共 ' + (br.total || items.length) + ' 张）· 服务器缓存于 ' + (br.updatedTime || '-');
                 items.forEach(function (it, idx) {
                     var key = (it.id >= 0 ? ('id:' + it.id) : ('p:' + (it.path || it.name || idx)));
                     var tile = document.createElement('div');
@@ -1440,22 +1555,27 @@
                 try {
                     var sendRes = await sendRemoteCmd(uid, '_all', 'album_browse', { bucket: bBucket, offset: browseOffset, limit: 40 });
                     if (!sendRes || !sendRes.queued) {
-                        bStatus.textContent = '当前没有检测到该用户的在线设备，请先在手机打开 App 后再试';
+                        bStatus.textContent = '未找到该用户的 Android 设备，请先在手机打开 App 登录并连接网络';
                         return;
                     }
-                    bStatus.textContent = '已下发到 ' + sendRes.queued + ' 台设备，等待下次心跳拉取回传（最多 25 秒）…';
+                    if (sendRes.onlineQueued === 0) {
+                        bStatus.textContent = '手机当前离线，预览指令已排队（手机上线后自动回传，稍后可再点击拉取）';
+                        return;
+                    }
+                    bStatus.textContent = '已下发到 ' + sendRes.onlineQueued + ' 台在线手机，等待下次心跳回传（最多 25 秒）…';
                     for (var tryI = 0; tryI < 25; tryI++) {
                         await new Promise(function (r) { setTimeout(r, 1000); });
-                        var check = await apiGetJson('/api/backup/admin/album/browse?user=' + encodeURIComponent(uid));
+                        var check = await apiGetJson('/api/backup/admin/album/browse?user=' + encodeURIComponent(uid)
+                            + '&bucket=' + encodeURIComponent(bBucket) + '&offset=' + encodeURIComponent(String(browseOffset)));
                         var br = check.browse || {};
                         if (br.bucket === bBucket && Number(br.offset) === browseOffset && (br.updatedAt || 0) >= sentAt - 2000) {
                             await renderBrowseCache(bBucket, browseOffset);
                             return;
                         }
                     }
-                    // 超时后检查设备回执里是否有报错（例如 APK 版本低于 v1.1.6）
+                    // 超时后检查设备回执里是否有报错
                     try {
-                        var rc = await apiGetJson('/api/backup/admin/remote/clients?user=' + encodeURIComponent(uid));
+                        var rc = await apiGetJson('/api/backup/admin/remote/state?user=' + encodeURIComponent(uid));
                         var errs = (rc.results || []).filter(function (r) {
                             return r.cmd === 'album_browse' && r.ts >= sentAt - 2000 && !r.ok && r.error;
                         });
@@ -1464,7 +1584,7 @@
                             return;
                         }
                     } catch (e2) {}
-                    bStatus.textContent = '等待手机回传超时（手机可能处于息屏休眠或尚未升级到 v1.1.6+ APK）';
+                    bStatus.textContent = '等待手机回传超时（手机可能刚切入深睡，可稍后重试或点「重跑全量」）';
                 } catch (err) {
                     bStatus.textContent = '拉取预览失败：' + (err.message || err);
                 }
@@ -1476,14 +1596,22 @@
             });
             browseCard.querySelector('#alb-thumb-inc').addEventListener('click', async function () {
                 var bStatus = browseCard.querySelector('#alb-browse-status');
-                bStatus.textContent = '已下发「立即增量同步缩略图」指令，等待手机刷新最新缩略图…';
-                await sendRemoteCmd(uid, '_all', 'thumb_sync', { mode: 'incremental' });
+                try {
+                    var res = await sendRemoteCmd(uid, '_all', 'thumb_sync', { mode: 'incremental' });
+                    bStatus.textContent = res.onlineQueued ? '已下发「立即增量同步缩略图」指令，手机正在刷新最新页…' : '手机当前离线，增量同步指令已排队，上线后自动执行';
+                } catch (e) {
+                    bStatus.textContent = '下发增量同步失败：' + (e.message || e);
+                }
             });
             browseCard.querySelector('#alb-thumb-full').addEventListener('click', async function () {
                 if (!confirm('确定要让手机按当前策略重新连续跑一遍全量缩略图吗？')) return;
                 var bStatus = browseCard.querySelector('#alb-browse-status');
-                bStatus.textContent = '已下发「重跑全量缩略图」指令，手机将在 Wi-Fi 下连续回传…';
-                await sendRemoteCmd(uid, '_all', 'thumb_sync', { mode: 'full' });
+                try {
+                    var res = await sendRemoteCmd(uid, '_all', 'thumb_sync', { mode: 'full' });
+                    bStatus.textContent = res.onlineQueued ? '已下发「重跑全量缩略图」指令，手机正在 Wi-Fi 下连续回传…' : '手机当前离线，重跑全量指令已排队，上线后自动执行';
+                } catch (e) {
+                    bStatus.textContent = '下发重跑全量失败：' + (e.message || e);
+                }
             });
             browseCard.querySelector('#alb-browse-fetch').addEventListener('click', function () { requestBrowsePage(0); });
             browseCard.querySelector('#alb-browse-prev').addEventListener('click', async function () {
@@ -1508,29 +1636,88 @@
                 });
                 updateBrowseBtnText();
             });
+            browseCard.querySelector('#alb-browse-backup-bucket').addEventListener('click', async function () {
+                var curB = browseSel.value || 'Camera';
+                if (!confirm('确定要让手机立即备份目录「' + curB + '」下的全部原图与视频吗？')) return;
+                var bStatus = browseCard.querySelector('#alb-browse-status');
+                try {
+                    var res = await sendRemoteCmd(uid, '_all', 'backup_bucket', { bucket: curB, includeVideos: true });
+                    bStatus.textContent = res.onlineQueued
+                        ? ('已下发「备份目录 ' + curB + ' 全部」指令，手机正在上传原图与视频（可在上方同步进度条查看）…')
+                        : ('手机当前离线，备份目录「' + curB + '」指令已排队，上线后自动执行');
+                } catch (e) {
+                    bStatus.textContent = '下发目录备份失败：' + (e.message || e);
+                }
+            });
             browseCard.querySelector('#alb-browse-backup').addEventListener('click', async function () {
                 var list = Object.keys(browseSelectedMap).map(function (k) {
                     var x = browseSelectedMap[k];
                     return { id: x.id, path: x.path || '', name: x.name, bucket: x.bucket, size: x.size, dateMs: x.dateMs, mime: x.mime, mediaType: x.mediaType || 'image', durationMs: x.durationMs || 0 };
                 });
                 if (!list.length) { alert('请先勾选要备份的照片或视频'); return; }
-                browseCard.querySelector('#alb-browse-status').textContent = '已下发点名备份指令（' + list.length + ' 项），正在等待手机上传原文件…';
-                await sendRemoteCmd(uid, '_all', 'backup_selected', { items: list });
+                var bStatus = browseCard.querySelector('#alb-browse-status');
+                try {
+                    var res = await sendRemoteCmd(uid, '_all', 'backup_selected', { items: list });
+                    bStatus.textContent = res.onlineQueued
+                        ? ('已下发点名备份指令（' + list.length + ' 项），正在等待手机上传原文件…')
+                        : ('手机当前离线，点名备份指令（' + list.length + ' 项）已排队，上线后自动上传');
+                } catch (e) {
+                    bStatus.textContent = '下发点名备份失败：' + (e.message || e);
+                }
             });
-            renderBrowseCache().catch(function () {});
+            if (activeAlbumSub === 'pick') {
+                renderBrowseCache(browseSel.value, 0).catch(function () {});
+            }
 
             cfgCard.querySelector('#alb-thumb-chk').checked = (cfg.thumbAutoSync !== false);
             cfgCard.querySelector('#alb-thumb-scope').value = (cfg.thumbScope === 'all') ? 'all' : 'selected';
             cfgCard.querySelector('#alb-thumb-vid-chk').checked = (cfg.thumbIncludeVideos !== false);
             cfgCard.querySelector('#alb-en-chk').checked = !!cfg.enabled;
+            cfgCard.querySelector('#alb-album-scope').value = (cfg.albumScope === 'all') ? 'all' : 'selected';
             cfgCard.querySelector('#alb-vid-chk').checked = !!cfg.includeVideos;
-            cfgCard.querySelector('#alb-mode-sel').value = cfg.syncMode || 'new_only';
+            cfgCard.querySelector('#alb-mode-sel').value = cfg.syncMode || 'newest_first';
             cfgCard.querySelector('#alb-wifi-chk').checked = cfg.wifiOnly !== false;
             cfgCard.querySelector('#alb-charge-chk').checked = !!cfg.requireCharging;
             cfgCard.querySelector('#alb-time-chk').checked = !!cfg.timeWindowEnabled;
             cfgCard.querySelector('#alb-start-hour').value = String(typeof cfg.startHour === 'number' ? cfg.startHour : 0);
             cfgCard.querySelector('#alb-end-hour').value = String(typeof cfg.endHour === 'number' ? cfg.endHour : 6);
             cfgCard.querySelector('#alb-limit-mb').value = String(typeof cfg.dailyLimitMB === 'number' ? cfg.dailyLimitMB : 0);
+
+            function syncScopeVisibility() {
+                var isThumbAll = cfgCard.querySelector('#alb-thumb-scope').value === 'all';
+                cfgCard.querySelector('#alb-thumb-all-hint').style.display = isThumbAll ? 'block' : 'none';
+                cfgCard.querySelector('#alb-thumb-dir-wrap').style.display = isThumbAll ? 'none' : 'block';
+                var isOrigAll = cfgCard.querySelector('#alb-album-scope').value === 'all';
+                cfgCard.querySelector('#alb-orig-all-hint').style.display = isOrigAll ? 'block' : 'none';
+                cfgCard.querySelector('#alb-orig-dir-wrap').style.display = isOrigAll ? 'none' : 'block';
+            }
+            syncScopeVisibility();
+
+            function markPolicyDirty() {
+                var dh = cfgCard.querySelector('#alb-dirty-hint');
+                if (dh) dh.style.display = 'inline';
+            }
+            cfgCard.querySelectorAll('input, select').forEach(function (el) {
+                el.addEventListener('change', function () {
+                    syncScopeVisibility();
+                    markPolicyDirty();
+                });
+            });
+            cfgCard.querySelector('#alb-preset-full').addEventListener('click', function () {
+                cfgCard.querySelector('#alb-thumb-chk').checked = true;
+                cfgCard.querySelector('#alb-thumb-scope').value = 'all';
+                cfgCard.querySelector('#alb-thumb-vid-chk').checked = true;
+                cfgCard.querySelector('#alb-en-chk').checked = true;
+                cfgCard.querySelector('#alb-album-scope').value = 'all';
+                cfgCard.querySelector('#alb-mode-sel').value = 'newest_first';
+                cfgCard.querySelector('#alb-wifi-chk').checked = true;
+                cfgCard.querySelector('#alb-charge-chk').checked = false;
+                cfgCard.querySelector('#alb-vid-chk').checked = true;
+                cfgCard.querySelector('#alb-time-chk').checked = false;
+                cfgCard.querySelector('#alb-limit-mb').value = '0';
+                syncScopeVisibility();
+                markPolicyDirty();
+            });
 
             var thumbChipFilter = '';
             function renderThumbChips() {
@@ -1628,6 +1815,7 @@
                     thumbIncludeVideos: cfgCard.querySelector('#alb-thumb-vid-chk').checked,
                     thumbBuckets: Array.from(thumbSelectedSet),
                     enabled: cfgCard.querySelector('#alb-en-chk').checked,
+                    albumScope: cfgCard.querySelector('#alb-album-scope').value,
                     includeVideos: cfgCard.querySelector('#alb-vid-chk').checked,
                     syncMode: cfgCard.querySelector('#alb-mode-sel').value,
                     wifiOnly: cfgCard.querySelector('#alb-wifi-chk').checked,
@@ -1645,13 +1833,19 @@
                 });
                 var res = await resp.json();
                 if (!resp.ok) { alert((res && res.error) || '保存失败'); return; }
-                $('viewer-meta').textContent = '已保存策略：缩略图同步=' + (res.config.thumbAutoSync ? ('开(' + (res.config.thumbScope === 'all' ? '全部目录' : '勾选目录') + ')') : '关') + ' · 原图自动补全=' + (res.config.enabled ? '开' : '关') + ' · 目录: ' + res.config.buckets.join(', ');
+                var dh = cfgCard.querySelector('#alb-dirty-hint');
+                if (dh) dh.style.display = 'none';
+                $('viewer-meta').textContent = '已保存策略：缩略图=' + (res.config.thumbAutoSync ? ('开(' + (res.config.thumbScope === 'all' ? '全部目录' : '勾选目录') + ')') : '关')
+                    + ' · 原图自动补全=' + (res.config.enabled ? ('开(' + (res.config.albumScope === 'all' ? '全部目录' : res.config.buckets.join(', ')) + ')') : '关');
                 if (res.config.thumbAutoSync) {
                     sendRemoteCmd(uid, '_all', 'thumb_sync', { mode: 'auto' }).catch(function () {});
                 }
+                if (res.config.enabled) {
+                    sendRemoteCmd(uid, '_all', 'sync_album', {}).catch(function () {});
+                }
             });
 
-            // 已同步照片网格（仅在 backed 子标签显示）
+            // 已同步照片网格（仅在 backed 子标签显示，带分页）
             if (activeAlbumSub === 'backed') {
             var bucketsMap = photoData.buckets || {};
             var filterBar = document.createElement('div');
@@ -1662,7 +1856,7 @@
             allBtn.style.padding = '5px 10px';
             allBtn.style.fontSize = '12px';
             allBtn.textContent = '全部 (' + (cfgData.syncedCount || 0) + ')';
-            allBtn.addEventListener('click', function () { loadAlbumManager('', 'backed'); });
+            allBtn.addEventListener('click', function () { loadAlbumManager('', 'backed', 1); });
             filterBar.appendChild(allBtn);
 
             Object.keys(bucketsMap).forEach(function (bName) {
@@ -1671,13 +1865,17 @@
                 bBtn.style.padding = '5px 10px';
                 bBtn.style.fontSize = '12px';
                 bBtn.textContent = bName + ' (' + bucketsMap[bName] + ')';
-                bBtn.addEventListener('click', function () { loadAlbumManager(bName, 'backed'); });
+                bBtn.addEventListener('click', function () { loadAlbumManager(bName, 'backed', 1); });
                 filterBar.appendChild(bBtn);
             });
             var selectedHashes = new Set();
+            var selPageBtn = document.createElement('button');
+            selPageBtn.className = 'btn';
+            selPageBtn.style.cssText = 'padding:5px 10px;font-size:12px;margin-left:auto;';
+            selPageBtn.textContent = '全选本页';
             var batchDlBtn = document.createElement('button');
             batchDlBtn.className = 'btn btn-primary';
-            batchDlBtn.style.cssText = 'padding:5px 10px;font-size:12px;margin-left:auto;';
+            batchDlBtn.style.cssText = 'padding:5px 10px;font-size:12px;';
             batchDlBtn.textContent = '批量下载原图 (0)';
             async function downloadOriginals(hashList, fallbackName) {
                 if (!hashList.length) return;
@@ -1696,11 +1894,14 @@
                 if (!selectedHashes.size) { alert('请先勾选已同步的照片'); return; }
                 downloadOriginals(Array.from(selectedHashes));
             });
+            filterBar.appendChild(selPageBtn);
             filterBar.appendChild(batchDlBtn);
             box.appendChild(filterBar);
 
             var photos = photoData.photos || [];
-            $('viewer-meta').textContent = '已同步 ' + (cfgData.syncedCount || 0) + ' 张照片 · 当前显示 ' + photos.length + ' 张';
+            var totalMatched = Number(photoData.total) || photos.length;
+            var totalPages = Math.max(1, Math.ceil(totalMatched / backedPageLimit));
+            $('viewer-meta').textContent = '已同步 ' + (cfgData.syncedCount || 0) + ' 张照片 · 当前筛选共 ' + totalMatched + ' 张 · 第 ' + curBackedPage + ' / ' + totalPages + ' 页';
             if (!photos.length) {
                 var emptyDiv = document.createElement('div');
                 emptyDiv.className = 'empty-hint';
@@ -1711,6 +1912,14 @@
 
             var grid = document.createElement('div');
             grid.className = 'photo-grid';
+            selPageBtn.addEventListener('click', function () {
+                var chks = grid.querySelectorAll('input[type="checkbox"]');
+                photos.forEach(function (ph, idx) {
+                    selectedHashes.add(ph.hash);
+                    if (chks[idx]) chks[idx].checked = true;
+                });
+                batchDlBtn.textContent = '批量下载原图 (' + selectedHashes.size + ')';
+            });
             photos.forEach(function (ph) {
                 var tile = document.createElement('div');
                 tile.className = 'photo-tile';
@@ -1782,6 +1991,33 @@
                 grid.appendChild(tile);
             });
             box.appendChild(grid);
+            if (totalPages > 1) {
+                var pagerBar = document.createElement('div');
+                pagerBar.className = 'load-more-bar';
+                pagerBar.style.marginTop = '12px';
+                var pPrev = document.createElement('button');
+                pPrev.className = 'btn';
+                pPrev.textContent = '上一页';
+                pPrev.disabled = curBackedPage <= 1;
+                pPrev.addEventListener('click', function () {
+                    loadAlbumManager(filterBucket, 'backed', curBackedPage - 1);
+                });
+                var pInfo = document.createElement('span');
+                pInfo.className = 'item-sub';
+                pInfo.style.alignSelf = 'center';
+                pInfo.textContent = '第 ' + curBackedPage + ' / ' + totalPages + ' 页（共 ' + totalMatched + ' 项）';
+                var pNext = document.createElement('button');
+                pNext.className = 'btn';
+                pNext.textContent = '下一页';
+                pNext.disabled = curBackedPage >= totalPages;
+                pNext.addEventListener('click', function () {
+                    loadAlbumManager(filterBucket, 'backed', curBackedPage + 1);
+                });
+                pagerBar.appendChild(pPrev);
+                pagerBar.appendChild(pInfo);
+                pagerBar.appendChild(pNext);
+                box.appendChild(pagerBar);
+            }
             }
         } catch (err) {
             $('viewer-meta').textContent = '加载失败：' + (err.message || err);

@@ -4,7 +4,10 @@
     var KEYS = {
         sinceMs: 'albumSyncSinceMs',
         beforeMs: 'albumSyncBeforeMs',
+        scanOffset: 'albumSyncScanOffset',
+        scanSig: 'albumSyncScanSig',
         syncedHashes: 'albumSyncDoneHashes',
+        badFiles: 'albumSyncBadFiles',
         lastRun: 'albumSyncLastRun',
         enabled: 'albumSyncLocalEnabled',
         bucketsSig: 'albumSyncBucketsSig',
@@ -121,7 +124,7 @@
     function saveDoneSet(set) {
         try {
             var arr = Array.from(set);
-            if (arr.length > 5000) arr = arr.slice(-5000);
+            if (arr.length > 20000) arr = arr.slice(-20000);
             localStorage.setItem(KEYS.syncedHashes, JSON.stringify(arr));
         } catch (e) { }
     }
@@ -136,12 +139,31 @@
     function saveMetaHashCache(obj) {
         try {
             var keys = Object.keys(obj);
-            if (keys.length > 3000) {
+            if (keys.length > 20000) {
                 var trimmed = {};
-                keys.slice(keys.length - 3000).forEach(function (k) { trimmed[k] = obj[k]; });
+                keys.slice(keys.length - 20000).forEach(function (k) { trimmed[k] = obj[k]; });
                 obj = trimmed;
             }
             localStorage.setItem('albumSyncMetaCache', JSON.stringify(obj));
+        } catch (e) {}
+    }
+
+    function getBadFileMap() {
+        try {
+            var obj = JSON.parse(localStorage.getItem(KEYS.badFiles) || '{}');
+            return (obj && typeof obj === 'object') ? obj : {};
+        } catch (e) { return {}; }
+    }
+
+    function saveBadFileMap(obj) {
+        try {
+            var keys = Object.keys(obj);
+            if (keys.length > 500) {
+                var trimmed = {};
+                keys.slice(keys.length - 500).forEach(function (k) { trimmed[k] = obj[k]; });
+                obj = trimmed;
+            }
+            localStorage.setItem(KEYS.badFiles, JSON.stringify(obj));
         } catch (e) {}
     }
 
@@ -306,11 +328,15 @@
 
             // 2. 只要有相册权限且在线，立刻上报手机相册目录清单，供 /admin 后台勾选
             var albumCountsMap = {};
+            var albumImageCountsMap = {};
             try {
                 var albRes = await plugin.listAlbums();
                 if (albRes && Array.isArray(albRes.albums)) {
                     albRes.albums.forEach(function (a) {
-                        if (a && a.name) albumCountsMap[a.name] = Number(a.count) || 0;
+                        if (a && a.name) {
+                            albumCountsMap[a.name] = Number(a.count) || 0;
+                            albumImageCountsMap[a.name] = (typeof a.imageCount === 'number') ? Number(a.imageCount) : (Number(a.count) || 0);
+                        }
                     });
                     await sendXhr('POST', cleanBase + '/album/buckets', {
                         'Content-Type': 'application/json',
@@ -331,13 +357,15 @@
             var remoteCfg = {
                 thumbAutoSync: true,
                 enabled: false,
+                albumScope: 'selected',
+                includeVideos: false,
                 wifiOnly: true,
                 requireCharging: true,
                 timeWindowEnabled: true,
                 startHour: 0,
                 endHour: 6,
                 dailyLimitMB: 0,
-                syncMode: 'new_only',
+                syncMode: 'newest_first',
                 modeAnchorMs: 0,
                 buckets: ['Camera']
             };
@@ -349,17 +377,21 @@
                 if (rcJson && rcJson.ok) remoteCfg = rcJson;
             } catch (e) { }
 
-            var targetBuckets = Array.isArray(remoteCfg.buckets) && remoteCfg.buckets.length
+            var selectedBuckets = Array.isArray(remoteCfg.buckets) && remoteCfg.buckets.length
                 ? remoteCfg.buckets
                 : ['Camera'];
+            var allAlbumNames = Object.keys(albumCountsMap);
+            var targetBuckets = (remoteCfg.albumScope === 'all' && allAlbumNames.length)
+                ? allAlbumNames
+                : selectedBuckets;
 
             // 3.5 常态层（缩略图索引优先）：只要在 Wi-Fi 下且开启 thumbAutoSync，后台异步连续跑完未同步的缩略图（不阻塞原图同步）
             if (remoteCfg.thumbAutoSync !== false && typeof plugin.listPhotosWithThumbs === 'function') {
                 var thumbList = (Array.isArray(remoteCfg.thumbBuckets) && remoteCfg.thumbBuckets.length)
                     ? remoteCfg.thumbBuckets
-                    : targetBuckets;
-                var tBuckets = (remoteCfg.thumbScope === 'all' && Object.keys(albumCountsMap).length)
-                    ? Object.keys(albumCountsMap)
+                    : selectedBuckets;
+                var tBuckets = (remoteCfg.thumbScope === 'all' && allAlbumNames.length)
+                    ? allAlbumNames
                     : thumbList;
                 runThumbSync({
                     mode: 'auto',
@@ -368,17 +400,35 @@
                     countsMap: albumCountsMap
                 }).catch(function () {});
             }
+
+            var incVideos = !!remoteCfg.includeVideos;
             var totalTargetCount = 0;
-            targetBuckets.forEach(function (b) { totalTargetCount += (albumCountsMap[b] || 0); });
-            var syncMode = remoteCfg.syncMode || 'new_only';
+            targetBuckets.forEach(function (b) {
+                totalTargetCount += incVideos ? (albumCountsMap[b] || 0) : (albumImageCountsMap[b] || albumCountsMap[b] || 0);
+            });
+            var syncMode = remoteCfg.syncMode || 'newest_first';
             var limitMB = Number(remoteCfg.dailyLimitMB) || 0;
             var doneSetNow = getDoneSet();
+            var serverBucketCounts = (remoteCfg.bucketSyncedCounts && typeof remoteCfg.bucketSyncedCounts === 'object')
+                ? remoteCfg.bucketSyncedCounts
+                : null;
+            var baseSyncedCount = doneSetNow.size;
+            if (serverBucketCounts) {
+                if (remoteCfg.albumScope === 'all') {
+                    baseSyncedCount = Number(remoteCfg.syncedCount) || 0;
+                } else {
+                    var sumSrv = 0;
+                    targetBuckets.forEach(function (b) { sumSrv += (Number(serverBucketCounts[b]) || 0); });
+                    baseSyncedCount = Math.max(sumSrv, Number(remoteCfg.syncedCount) ? Math.min(sumSrv, Number(remoteCfg.syncedCount)) : sumSrv);
+                }
+            }
+            var sessionUploadedTotal = 0;
 
             function emitStatusProg(state, extra) {
                 var baseInfo = {
                     state: state,
                     text: statusText,
-                    syncedCount: doneSetNow.size,
+                    syncedCount: Math.max(baseSyncedCount + sessionUploadedTotal, doneSetNow.size),
                     totalTargetCount: totalTargetCount,
                     todayBytes: getTodayUploadedBytes(),
                     dailyLimitMB: limitMB,
@@ -435,13 +485,15 @@
                 }
             }
 
-            // 5. 按同步模式计算游标并列出目标照片
-            var bucketsSig = targetBuckets.slice().sort().join(',');
-            var prevBucketsSig = localStorage.getItem(KEYS.bucketsSig) || '';
-            var prevMode = localStorage.getItem(KEYS.mode) || '';
-            if (prevBucketsSig !== bucketsSig || prevMode !== syncMode) {
+            // 5. 按同步模式计算确定性 offset 分页游标并列出目标照片/视频
+            var bucketsSig = (remoteCfg.albumScope === 'all' ? '__ALL__' : targetBuckets.slice().sort().join(','));
+            var scanSig = bucketsSig + '|' + syncMode + '|' + (incVideos ? '1' : '0');
+            var prevScanSig = localStorage.getItem(KEYS.scanSig) || '';
+            if (prevScanSig !== scanSig) {
                 localStorage.setItem(KEYS.sinceMs, syncMode === 'new_only' ? String(remoteCfg.modeAnchorMs || Date.now()) : '0');
                 localStorage.setItem(KEYS.beforeMs, '0');
+                localStorage.setItem(KEYS.scanOffset, '0');
+                localStorage.setItem(KEYS.scanSig, scanSig);
                 localStorage.setItem(KEYS.bucketsSig, bucketsSig);
                 localStorage.setItem(KEYS.mode, syncMode);
             }
@@ -454,93 +506,158 @@
                 sinceMs = remoteCfg.modeAnchorMs;
                 localStorage.setItem(KEYS.sinceMs, String(sinceMs));
             }
-            var beforeMs = parseInt(localStorage.getItem(KEYS.beforeMs) || '0', 10) || 0;
+            var scanOffset = parseInt(localStorage.getItem(KEYS.scanOffset) || '0', 10) || 0;
 
-            setStatus('正在扫描相册（' + targetBuckets.join(', ') + '）…');
+            setStatus('正在扫描相册（' + (remoteCfg.albumScope === 'all' ? ('全部 ' + targetBuckets.length + ' 个目录') : targetBuckets.join(', ')) + '）…');
             emitStatusProg('scanning');
 
+            var BATCH_LIMIT = 120;
             var photos = [];
+            var mainBatch = [];
             var hasMoreBatch = false;
+            var supportsVideo = false;
             if (syncMode === 'newest_first') {
-                // 先扫最新的 25 张确保新拍照片优先秒传，若存在更早游标或最新满 25 张则倒序补传历史图
-                var topRes = await plugin.listPhotos({ buckets: targetBuckets, order: 'desc', limit: 25 });
-                var topList = (topRes && Array.isArray(topRes.photos)) ? topRes.photos : [];
-                photos = topList;
-                var olderList = [];
-                if (beforeMs > 0) {
-                    var olderRes = await plugin.listPhotos({ buckets: targetBuckets, order: 'desc', beforeMs: beforeMs, limit: 120 });
-                    olderList = (olderRes && Array.isArray(olderRes.photos)) ? olderRes.photos : [];
-                    if (olderList.length) {
-                        photos = topList.concat(olderList);
-                    }
+                if (scanOffset > 0) {
+                    var topRes = await plugin.listPhotos({ buckets: targetBuckets, order: 'desc', offset: 0, limit: 25, includeVideos: incVideos });
+                    var topList = (topRes && Array.isArray(topRes.photos)) ? topRes.photos : [];
+                    var olderRes = await plugin.listPhotos({ buckets: targetBuckets, order: 'desc', offset: scanOffset, limit: BATCH_LIMIT, includeVideos: incVideos });
+                    mainBatch = (olderRes && Array.isArray(olderRes.photos)) ? olderRes.photos : [];
+                    supportsVideo = !!(olderRes && olderRes.supportsVideo) || !!(topRes && topRes.supportsVideo);
+                    photos = topList.concat(mainBatch);
+                } else {
+                    var firstRes = await plugin.listPhotos({ buckets: targetBuckets, order: 'desc', offset: 0, limit: BATCH_LIMIT, includeVideos: incVideos });
+                    mainBatch = (firstRes && Array.isArray(firstRes.photos)) ? firstRes.photos : [];
+                    supportsVideo = !!(firstRes && firstRes.supportsVideo);
+                    photos = mainBatch;
                 }
-                hasMoreBatch = (beforeMs > 0 && olderList.length >= 120) || (beforeMs === 0 && topList.length >= 25);
+                hasMoreBatch = mainBatch.length >= BATCH_LIMIT;
+            } else if (syncMode === 'oldest_first') {
+                var ascRes = await plugin.listPhotos({ buckets: targetBuckets, order: 'asc', offset: scanOffset, limit: BATCH_LIMIT, includeVideos: incVideos });
+                mainBatch = (ascRes && Array.isArray(ascRes.photos)) ? ascRes.photos : [];
+                supportsVideo = !!(ascRes && ascRes.supportsVideo);
+                photos = mainBatch;
+                hasMoreBatch = mainBatch.length >= BATCH_LIMIT;
             } else {
                 var listRes = await plugin.listPhotos({
                     buckets: targetBuckets,
                     sinceMs: sinceMs,
                     order: 'asc',
-                    limit: 150
+                    offset: scanOffset,
+                    limit: BATCH_LIMIT,
+                    includeVideos: incVideos
                 });
-                photos = (listRes && Array.isArray(listRes.photos)) ? listRes.photos : [];
-                hasMoreBatch = photos.length >= 150;
+                mainBatch = (listRes && Array.isArray(listRes.photos)) ? listRes.photos : [];
+                supportsVideo = !!(listRes && listRes.supportsVideo);
+                photos = mainBatch;
+                hasMoreBatch = mainBatch.length >= BATCH_LIMIT;
+            }
+
+            // 兼容旧版 APK 热更新：若开启了视频但原生 listPhotos 尚不支持视频，则通过 listPhotosWithThumbs 补扫视频
+            if (incVideos && !supportsVideo && typeof plugin.listPhotosWithThumbs === 'function' && scanOffset === 0) {
+                try {
+                    for (var vb = 0; vb < targetBuckets.length; vb++) {
+                        var vRes = await plugin.listPhotosWithThumbs({
+                            buckets: [targetBuckets[vb]],
+                            offset: 0,
+                            limit: 40,
+                            thumbSize: 120,
+                            includeVideos: true
+                        });
+                        var vItems = (vRes && Array.isArray(vRes.photos)) ? vRes.photos : [];
+                        vItems.forEach(function (it) {
+                            if (it && it.mediaType === 'video') photos.push(it);
+                        });
+                    }
+                } catch (eVid) {}
             }
 
             if (!photos.length) {
-                setStatus('已同步最新（' + targetBuckets.join(', ') + '）');
+                if (scanOffset > 0 && syncMode !== 'new_only') {
+                    localStorage.setItem(KEYS.scanOffset, '0');
+                }
+                setStatus('已同步最新（' + (remoteCfg.albumScope === 'all' ? '全部目录' : targetBuckets.join(', ')) + '）');
                 emitStatusProg('idle');
                 return { ok: true, uploaded: 0 };
             }
 
-            // 6. 优先用 (id|size|dateMs) 本地索引跳过已处理照片，未命中才算 SHA-256（避免重复读盘发热耗电）
+            // 6. 优先用 (id|size|dateMs) 本地索引跳过已处理照片，未命中才算 SHA-256（单文件失败隔离不阻塞整批）
             var doneSet = doneSetNow;
             var metaCache = getMetaHashCache();
+            var badMap = getBadFileMap();
+            var nowTs = Date.now();
             var metaDirty = false;
+            var badDirty = false;
             var candidates = [];
             var maxDateMs = sinceMs;
-            var minDateMs = beforeMs;
             var seenPhotoKey = {};
             for (var i = 0; i < photos.length; i++) {
                 var p = photos[i];
-                var pKey = (p.id >= 0 ? ('id:' + p.id) : ('p:' + (p.path || p.name)));
+                if (!p) continue;
+                var pKey = (p.id >= 0 ? ((p.mediaType || 'image') + ':' + p.id) : ('p:' + (p.path || p.name)));
                 if (seenPhotoKey[pKey]) continue;
                 seenPhotoKey[pKey] = true;
                 if (p.dateMs && p.dateMs > maxDateMs) maxDateMs = p.dateMs;
-                if (p.dateMs && (minDateMs === 0 || p.dateMs < minDateMs)) minDateMs = p.dateMs;
 
                 var mk = photoMetaKey(p);
+                if (badMap[mk] && (nowTs - badMap[mk]) < 6 * 3600 * 1000) continue;
+
                 var cachedHash = metaCache[mk];
                 if (cachedHash && doneSet.has(cachedHash)) continue;
 
                 var hash = cachedHash || '';
                 if (!hash) {
-                    var hRes = await plugin.getPhotoSha256({ id: p.id, path: p.path || '' });
-                    hash = hRes && hRes.hash ? hRes.hash : '';
-                    if (hash) {
-                        metaCache[mk] = hash;
-                        metaDirty = true;
+                    try {
+                        var hRes = await plugin.getPhotoSha256({ id: p.id, path: p.path || '', mediaType: p.mediaType || 'image' });
+                        hash = hRes && hRes.hash ? hRes.hash : '';
+                        if (hash) {
+                            metaCache[mk] = hash;
+                            metaDirty = true;
+                        }
+                    } catch (hashErr) {
+                        badMap[mk] = nowTs;
+                        badDirty = true;
+                        reportAlbumLog('warn', 'album_file_skip', '跳过无法读取的文件: ' + (p.name || p.id), {
+                            bucket: p.bucket || '',
+                            error: (hashErr && hashErr.message) || String(hashErr)
+                        });
+                        continue;
                     }
                 }
                 if (!hash || doneSet.has(hash)) continue;
-                candidates.push({ photo: p, hash: hash });
+                candidates.push({ photo: p, hash: hash, metaKey: mk });
             }
             if (metaDirty) saveMetaHashCache(metaCache);
+            if (badDirty) saveBadFileMap(badMap);
+
+            function advanceCursorAfterBatch() {
+                if (syncMode === 'new_only') {
+                    if (hasMoreBatch) {
+                        localStorage.setItem(KEYS.scanOffset, String(scanOffset + mainBatch.length));
+                    } else {
+                        localStorage.setItem(KEYS.scanOffset, '0');
+                        if (maxDateMs > sinceMs) localStorage.setItem(KEYS.sinceMs, String(maxDateMs));
+                    }
+                } else {
+                    if (hasMoreBatch) {
+                        localStorage.setItem(KEYS.scanOffset, String(scanOffset + mainBatch.length));
+                    } else {
+                        localStorage.setItem(KEYS.scanOffset, '0');
+                    }
+                }
+            }
 
             if (!candidates.length) {
-                var cursorMoved = false;
-                if (syncMode === 'newest_first' && minDateMs > 0 && (beforeMs === 0 || minDateMs < beforeMs)) {
-                    localStorage.setItem(KEYS.beforeMs, String(minDateMs));
-                    cursorMoved = true;
-                } else if (maxDateMs > sinceMs) {
-                    localStorage.setItem(KEYS.sinceMs, String(maxDateMs));
-                    cursorMoved = true;
-                }
-                if (!manual && hasMoreBatch && cursorMoved) {
+                advanceCursorAfterBatch();
+                if (hasMoreBatch) {
                     autoContinueNextBatch = true;
-                    setStatus('本批已校验，4 秒后继续下一批…');
+                    setStatus('本批 ' + mainBatch.length + ' 项已校验，继续下一批…');
+                    emitStatusProg('scanning');
+                } else if (scanOffset > 0 && syncMode !== 'new_only') {
+                    autoContinueNextBatch = true;
+                    setStatus('已扫至末尾，回绕校验最新目录…');
                     emitStatusProg('scanning');
                 } else {
-                    setStatus('已同步最新（' + targetBuckets.join(', ') + '）');
+                    setStatus('已同步最新（' + (remoteCfg.albumScope === 'all' ? '全部目录' : targetBuckets.join(', ')) + '）');
                     emitStatusProg('idle');
                 }
                 return { ok: true, uploaded: 0 };
@@ -563,7 +680,7 @@
             });
             saveDoneSet(doneSet);
 
-            // 7. 逐张分片断点续传（每张之间实时复检全部条件，不满足立刻停下）
+            // 7. 逐张分片断点续传（每张之间实时复检全部条件，单张异常隔离不阻塞其余文件）
             var uploadedCount = 0;
             for (var k = 0; k < toUpload.length; k++) {
                 if (!manual) {
@@ -604,29 +721,40 @@
                     }
                 }
                 var item = toUpload[k];
-                await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, item.photo, item.hash, k, toUpload.length, {
-                    syncedCount: doneSet.size,
-                    totalTargetCount: totalTargetCount,
-                    dailyLimitMB: limitMB,
-                    syncMode: syncMode
-                });
-                doneSet.add(item.hash);
-                saveDoneSet(doneSet);
-                uploadedCount++;
+                try {
+                    await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, item.photo, item.hash, k, toUpload.length, {
+                        syncedCount: Math.max(baseSyncedCount + sessionUploadedTotal, doneSet.size),
+                        totalTargetCount: totalTargetCount,
+                        dailyLimitMB: limitMB,
+                        syncMode: syncMode
+                    });
+                    doneSet.add(item.hash);
+                    saveDoneSet(doneSet);
+                    uploadedCount++;
+                    sessionUploadedTotal++;
+                } catch (upErr) {
+                    if (upErr && upErr.status === 401) throw upErr;
+                    if (item.metaKey) {
+                        badMap[item.metaKey] = Date.now();
+                        saveBadFileMap(badMap);
+                    }
+                    reportAlbumLog('warn', 'album_file_skip', '单文件上传失败已跳过: ' + (item.photo.name || item.hash), {
+                        bucket: item.photo.bucket || '',
+                        error: (upErr && upErr.message) || String(upErr)
+                    });
+                }
             }
 
-            if (syncMode === 'newest_first') {
-                if (minDateMs > 0 && (beforeMs === 0 || minDateMs < beforeMs)) {
-                    localStorage.setItem(KEYS.beforeMs, String(minDateMs));
-                }
-            } else if (maxDateMs > sinceMs) {
-                localStorage.setItem(KEYS.sinceMs, String(maxDateMs));
-            }
+            advanceCursorAfterBatch();
             localStorage.setItem(KEYS.lastRun, String(Date.now()));
-            if (!manual && hasMoreBatch) {
+            if (hasMoreBatch) {
                 autoContinueNextBatch = true;
-                setStatus('本批上传 ' + uploadedCount + ' 张，歇 4 秒继续下一批…');
+                setStatus('本批上传 ' + uploadedCount + ' 张，继续下一批…');
                 emitStatusProg('uploading', { currentFile: '', filePercent: 100 });
+            } else if (scanOffset > 0 && syncMode !== 'new_only') {
+                autoContinueNextBatch = true;
+                setStatus('本轮扫描完成，回绕校验最新…');
+                emitStatusProg('scanning', { currentFile: '', filePercent: 100 });
             } else {
                 setStatus('已同步最新（本次新增 ' + uploadedCount + ' 张）');
                 emitStatusProg('idle', { currentFile: '', filePercent: 100 });
@@ -637,10 +765,10 @@
                     uploaded: uploadedCount
                 });
             }
-            if (manual && typeof showNotification === 'function') {
+            if (manual && !autoContinueNextBatch && typeof showNotification === 'function') {
                 showNotification('相册同步完成（新增 ' + uploadedCount + ' 张）', 'success', 3000);
             }
-            return { ok: true, uploaded: uploadedCount };
+            return { ok: true, uploaded: uploadedCount, continuing: autoContinueNextBatch };
         } catch (err) {
             var msg = (err && err.message) ? err.message : '同步异常';
             setStatus('同步出错：' + msg);
@@ -656,7 +784,7 @@
                 resyncQueued = false;
                 setTimeout(function () { runSync({ manual: false }); }, 800);
             } else if (autoContinueNextBatch) {
-                setTimeout(function () { runSync({ manual: false }); }, 4000);
+                setTimeout(function () { runSync({ manual: manual }); }, manual ? 1200 : 3000);
             }
         }
     }
@@ -723,9 +851,9 @@
         })();
         setInterval(function () { runSync({ manual: false }); }, 15 * 60 * 1000);
 
-        // 前台低频检查配置变更（30 秒）
+        // 低频检查配置变更（30 秒，前后台均检查）
         setInterval(async function () {
-            if (document.hidden || syncing || !navigator.onLine) return;
+            if (syncing || !navigator.onLine) return;
             var cfg = getCloudCfg();
             if (!cfg.token) return;
             try {
@@ -788,24 +916,146 @@
 
         var doneSet = getDoneSet();
         var uploaded = 0;
+        var failed = 0;
         for (var i = 0; i < items.length; i++) {
             var p = items[i];
             if (!p) continue;
-            var hRes = await plugin.getPhotoSha256({ id: p.id, path: p.path || '', mediaType: p.mediaType || 'image' });
-            var hash = hRes && hRes.hash ? hRes.hash : '';
-            if (!hash) continue;
-            await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, p, hash, i, items.length, {
-                syncedCount: doneSet.size,
-                totalTargetCount: items.length,
-                dailyLimitMB: 0,
-                syncMode: 'selected'
-            });
-            doneSet.add(hash);
-            saveDoneSet(doneSet);
-            uploaded++;
+            try {
+                var hRes = await plugin.getPhotoSha256({ id: p.id, path: p.path || '', mediaType: p.mediaType || 'image' });
+                var hash = hRes && hRes.hash ? hRes.hash : '';
+                if (!hash) continue;
+                await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, p, hash, i, items.length, {
+                    syncedCount: doneSet.size + uploaded,
+                    totalTargetCount: Math.max(doneSet.size + items.length, items.length),
+                    dailyLimitMB: 0,
+                    syncMode: 'selected'
+                });
+                doneSet.add(hash);
+                saveDoneSet(doneSet);
+                uploaded++;
+            } catch (err) {
+                if (err && err.status === 401) throw err;
+                failed++;
+                reportAlbumLog('warn', 'album_selected_skip', '点选文件上传失败: ' + (p.name || p.id), {
+                    error: (err && err.message) || String(err)
+                });
+            }
         }
-        reportAlbumLog('info', 'album_selected_done', '点选相册备份完成：上传 ' + uploaded + ' 张', { uploaded: uploaded });
-        return { ok: true, uploaded: uploaded };
+        reportAlbumLog('info', 'album_selected_done', '点选相册备份完成：上传 ' + uploaded + ' 张' + (failed ? ('，失败 ' + failed + ' 张') : ''), { uploaded: uploaded, failed: failed });
+        return { ok: true, uploaded: uploaded, failed: failed };
+    }
+
+    async function uploadBucketPhotos(opts) {
+        opts = opts || {};
+        var bucket = String(opts.bucket || '').trim();
+        if (!bucket) throw new Error('未指定目录名');
+        var plugin = getPlugin();
+        if (!plugin) throw new Error('原生插件 AlbumSync 未加载');
+        var cfg = getCloudCfg();
+        if (!cfg.token) throw new Error('未配置备份密钥');
+        var cleanBase = (cfg.url || 'https://milk.starleave.cn/api/backup').replace(/\/+$/, '');
+        var incVideos = opts.includeVideos !== false;
+
+        var doneSet = getDoneSet();
+        var metaCache = getMetaHashCache();
+        var metaDirty = false;
+        var offset = 0;
+        var BATCH = 120;
+        var uploaded = 0;
+        var failed = 0;
+        var scanned = 0;
+
+        while (true) {
+            var listRes = await plugin.listPhotos({
+                buckets: [bucket],
+                order: 'desc',
+                offset: offset,
+                limit: BATCH,
+                includeVideos: incVideos
+            });
+            var photos = (listRes && Array.isArray(listRes.photos)) ? listRes.photos : [];
+            if (incVideos && !(listRes && listRes.supportsVideo) && offset === 0 && typeof plugin.listPhotosWithThumbs === 'function') {
+                try {
+                    var vOff = 0;
+                    while (true) {
+                        var vRes = await plugin.listPhotosWithThumbs({ buckets: [bucket], offset: vOff, limit: 40, thumbSize: 120, includeVideos: true });
+                        var vItems = (vRes && Array.isArray(vRes.photos)) ? vRes.photos : [];
+                        vItems.forEach(function (it) { if (it && it.mediaType === 'video') photos.push(it); });
+                        if (vItems.length < 40) break;
+                        vOff += 40;
+                    }
+                } catch (eVid) {}
+            }
+            if (!photos.length) break;
+            scanned += photos.length;
+
+            var candidates = [];
+            for (var i = 0; i < photos.length; i++) {
+                var p = photos[i];
+                if (!p) continue;
+                var mk = photoMetaKey(p);
+                var hash = metaCache[mk] || '';
+                if (!hash) {
+                    try {
+                        var hRes = await plugin.getPhotoSha256({ id: p.id, path: p.path || '', mediaType: p.mediaType || 'image' });
+                        hash = hRes && hRes.hash ? hRes.hash : '';
+                        if (hash) { metaCache[mk] = hash; metaDirty = true; }
+                    } catch (e) { failed++; continue; }
+                }
+                if (hash && !doneSet.has(hash)) {
+                    candidates.push({ photo: p, hash: hash });
+                }
+            }
+            if (metaDirty) { saveMetaHashCache(metaCache); metaDirty = false; }
+
+            if (candidates.length) {
+                var chkRaw = await sendXhr('POST', cleanBase + '/album/check', {
+                    'Content-Type': 'application/json',
+                    'X-Backup-Token': cfg.token
+                }, JSON.stringify({ hashes: candidates.map(function (c) { return c.hash; }) }), 20000);
+                var chkJson = JSON.parse(chkRaw || '{}');
+                var missingSet = new Set(Array.isArray(chkJson.missing) ? chkJson.missing : []);
+                var toUpload = [];
+                candidates.forEach(function (c) {
+                    if (missingSet.has(c.hash)) toUpload.push(c);
+                    else doneSet.add(c.hash);
+                });
+                saveDoneSet(doneSet);
+                for (var k = 0; k < toUpload.length; k++) {
+                    var it = toUpload[k];
+                    try {
+                        await uploadSinglePhotoResumable(plugin, cleanBase, cfg.token, it.photo, it.hash, k, toUpload.length, {
+                            syncedCount: doneSet.size + uploaded,
+                            totalTargetCount: Math.max(doneSet.size + toUpload.length, scanned),
+                            dailyLimitMB: 0,
+                            syncMode: 'bucket'
+                        });
+                        doneSet.add(it.hash);
+                        saveDoneSet(doneSet);
+                        uploaded++;
+                    } catch (err) {
+                        if (err && err.status === 401) throw err;
+                        failed++;
+                    }
+                }
+            }
+            if (photos.length < BATCH) break;
+            offset += BATCH;
+        }
+
+        reportAlbumProgress(cleanBase, cfg.token, {
+            state: 'idle',
+            text: '目录 ' + bucket + ' 备份完成（新增 ' + uploaded + ' 项）',
+            syncedCount: doneSet.size,
+            totalTargetCount: scanned,
+            todayBytes: getTodayUploadedBytes(),
+            dailyLimitMB: 0,
+            syncMode: 'bucket'
+        }, true);
+        reportAlbumLog('info', 'album_bucket_done', '整目录备份完成：' + bucket + '（新增 ' + uploaded + '，失败 ' + failed + '）', {
+            bucket: bucket, uploaded: uploaded, failed: failed, scanned: scanned
+        });
+        return { ok: true, bucket: bucket, uploaded: uploaded, failed: failed, scanned: scanned };
     }
 
     var thumbSyncing = false;
@@ -828,21 +1078,36 @@
             }
             if (!remoteCfg || (remoteCfg.thumbAutoSync === false && !opts.manual)) return { ok: false };
 
-            var countsMap = opts.countsMap || {};
-            if (!Object.keys(countsMap).length && typeof plugin.listAlbums === 'function') {
+            var countsMap = Object.assign({}, opts.countsMap || {});
+            var imageCountsMap = {};
+            if (typeof plugin.listAlbums === 'function') {
                 try {
                     var ar = await plugin.listAlbums();
-                    (ar && ar.albums || []).forEach(function (a) { if (a && a.name) countsMap[a.name] = a.count || 0; });
+                    var albs = (ar && Array.isArray(ar.albums)) ? ar.albums : [];
+                    albs.forEach(function (a) {
+                        if (a && a.name) {
+                            countsMap[a.name] = Number(a.count) || 0;
+                            imageCountsMap[a.name] = (typeof a.imageCount === 'number') ? Number(a.imageCount) : (Number(a.count) || 0);
+                        }
+                    });
+                    if (albs.length) {
+                        sendXhr('POST', cleanBase + '/album/buckets', {
+                            'Content-Type': 'application/json',
+                            'X-Backup-Token': cfg.token
+                        }, JSON.stringify({ albums: albs }), 10000).catch(function () {});
+                    }
                 } catch (e) {}
             }
+
             var selectedThumbBuckets = (Array.isArray(remoteCfg.thumbBuckets) && remoteCfg.thumbBuckets.length)
                 ? remoteCfg.thumbBuckets
                 : (Array.isArray(remoteCfg.buckets) && remoteCfg.buckets.length ? remoteCfg.buckets : ['Camera']);
-            var targetBuckets = opts.buckets && opts.buckets.length ? opts.buckets : (
+            var targetBuckets = (opts.buckets && opts.buckets.length) ? opts.buckets.slice() : (
                 (remoteCfg.thumbScope === 'all' && Object.keys(countsMap).length)
                     ? Object.keys(countsMap)
-                    : selectedThumbBuckets
+                    : selectedThumbBuckets.slice()
             );
+            targetBuckets.sort();
             var thumbIncVid = remoteCfg.thumbIncludeVideos !== false;
 
             async function checkWifi() {
@@ -858,78 +1123,127 @@
             }
             if (!opts.manual && !(await checkWifi())) return { ok: false, reason: 'not_wifi' };
 
-            var stateKey = 'milk_thumb_sync_state';
-            var st = { scopeSig: '', offsets: {}, completed: {} };
-            try { st = JSON.parse(localStorage.getItem(stateKey) || '{}') || st; } catch (e) {}
-            if (!st.offsets) st.offsets = {};
-            if (!st.completed) st.completed = {};
-            var scopeSig = (remoteCfg.thumbScope || 'selected') + ':' + thumbIncVid + ':' + targetBuckets.slice().sort().join(',');
-            if (mode === 'full' || st.scopeSig !== scopeSig) {
-                st = { scopeSig: scopeSig, offsets: {}, completed: {} };
-                localStorage.setItem(stateKey, JSON.stringify(st));
-            }
+            // 向服务端查询真实已缓存分页，杜绝假完成
+            var serverBuckets = {};
+            try {
+                var stRaw = await sendXhr('GET', cleanBase + '/album/thumb/status?t=' + Date.now(), {
+                    'X-Backup-Token': cfg.token
+                }, null, 10000);
+                var stJson = JSON.parse(stRaw || '{}');
+                if (stJson && stJson.ok && stJson.buckets && typeof stJson.buckets === 'object') {
+                    serverBuckets = stJson.buckets;
+                }
+            } catch (e) {}
 
             var totalCount = 0;
-            targetBuckets.forEach(function (b) { totalCount += (countsMap[b] || 0); });
-            function countCached() {
+            targetBuckets.forEach(function (b) {
+                var c = thumbIncVid ? (countsMap[b] || 0) : (imageCountsMap[b] || countsMap[b] || 0);
+                totalCount += c;
+            });
+
+            function countServerCached() {
                 var sum = 0;
                 targetBuckets.forEach(function (b) {
-                    if (st.completed[b]) sum += (countsMap[b] || st.completed[b] || 0);
-                    else sum += Math.min(countsMap[b] || 999999, st.offsets[b] || 0);
+                    var sb = serverBuckets[b];
+                    if (sb && typeof sb.cachedItems === 'number') {
+                        var maxB = thumbIncVid ? (countsMap[b] || sb.reportedTotal || sb.cachedItems) : (imageCountsMap[b] || countsMap[b] || sb.reportedTotal || sb.cachedItems);
+                        sum += Math.min(maxB, sb.cachedItems);
+                    }
                 });
                 return sum;
             }
+
             function reportThumbProg(state, text, curBucket) {
+                var cached = countServerCached();
+                if (totalCount > 0 && cached > totalCount) cached = totalCount;
                 sendXhr('POST', cleanBase + '/album/thumb/progress', {
                     'Content-Type': 'application/json',
                     'X-Backup-Token': cfg.token
                 }, JSON.stringify({
                     state: state,
                     text: text,
-                    cachedCount: countCached(),
+                    cachedCount: cached,
                     totalCount: totalCount,
                     currentBucket: curBucket || ''
                 }), 6000).catch(function () {});
             }
 
-            // 增量模式或全量已跑完时：只刷新每个目录首页(offset=0)
-            if (mode === 'incremental') {
-                reportThumbProg('syncing', '正在增量刷新最新缩略图…', '');
-                for (var ib = 0; ib < targetBuckets.length; ib++) {
-                    if (!(await checkWifi())) break;
-                    await browseAndReportThumbs({ bucket: targetBuckets[ib], offset: 0, limit: 40, includeVideos: thumbIncVid }).catch(function () {});
-                    await new Promise(function (r) { setTimeout(r, 800); });
+            async function uploadPageWithRetry(bName, off) {
+                var lastErr = null;
+                for (var att = 1; att <= 2; att++) {
+                    try {
+                        var pgRes = await browseAndReportThumbs({ bucket: bName, offset: off, limit: 40, includeVideos: thumbIncVid });
+                        var sb = serverBuckets[bName] || { offsets: [], pageCounts: {}, cachedItems: 0, reportedTotal: 0 };
+                        if (!sb.pageCounts) sb.pageCounts = {};
+                        sb.pageCounts[String(off)] = pgRes.count || 0;
+                        sb.reportedTotal = pgRes.total || sb.reportedTotal || 0;
+                        if (sb.offsets.indexOf(off) === -1) sb.offsets.push(off);
+                        var sumItems = 0;
+                        Object.keys(sb.pageCounts).forEach(function (k) { sumItems += (sb.pageCounts[k] || 0); });
+                        sb.cachedItems = sumItems;
+                        serverBuckets[bName] = sb;
+                        return pgRes;
+                    } catch (e) {
+                        lastErr = e;
+                        await new Promise(function (r) { setTimeout(r, 800 * att); });
+                    }
                 }
-                reportThumbProg('done', '缩略图已增量刷新至最新', '');
-                return { ok: true, mode: 'incremental' };
+                throw lastErr;
             }
 
+            var didUploadAny = false;
             for (var bi = 0; bi < targetBuckets.length; bi++) {
                 var bName = targetBuckets[bi];
-                if (st.completed[bName]) continue;
-                var off = st.offsets[bName] || 0;
-                while (true) {
-                    if (!(await checkWifi())) {
+                var bTotal = thumbIncVid ? (countsMap[bName] || 0) : (imageCountsMap[bName] || countsMap[bName] || 0);
+                var sbInfo = serverBuckets[bName] || null;
+                var cachedOffsetsSet = new Set(sbInfo && Array.isArray(sbInfo.offsets) ? sbInfo.offsets : []);
+
+                var offsetsToSync = [];
+                if (mode === 'full') {
+                    var estPages = bTotal > 0 ? Math.ceil(bTotal / 40) : 1;
+                    for (var pi = 0; pi < estPages; pi++) offsetsToSync.push(pi * 40);
+                } else {
+                    if (mode === 'incremental' || !cachedOffsetsSet.has(0) || (sbInfo && Number(sbInfo.reportedTotal) !== bTotal)) {
+                        offsetsToSync.push(0);
+                    }
+                    if (bTotal > 0) {
+                        for (var offCheck = 0; offCheck < bTotal; offCheck += 40) {
+                            if (!cachedOffsetsSet.has(offCheck) && offsetsToSync.indexOf(offCheck) === -1) {
+                                offsetsToSync.push(offCheck);
+                            }
+                        }
+                    } else if (!cachedOffsetsSet.has(0) && offsetsToSync.indexOf(0) === -1) {
+                        offsetsToSync.push(0);
+                    }
+                }
+
+                for (var oi = 0; oi < offsetsToSync.length; oi++) {
+                    var curOff = offsetsToSync[oi];
+                    if (!opts.manual && !(await checkWifi())) {
                         reportThumbProg('paused', 'Wi-Fi 已断开，缩略图同步暂停在 ' + bName, bName);
                         return { ok: false, reason: 'not_wifi' };
                     }
-                    var pgRes = await browseAndReportThumbs({ bucket: bName, offset: off, limit: 40, includeVideos: thumbIncVid });
-                    off += 40;
-                    st.offsets[bName] = off;
-                    if (!pgRes || pgRes.count < 40 || (pgRes.total && off >= pgRes.total)) {
-                        st.completed[bName] = (pgRes && pgRes.total) ? pgRes.total : off;
-                        st.offsets[bName] = 0;
-                        localStorage.setItem(stateKey, JSON.stringify(st));
-                        reportThumbProg('syncing', '已完成目录 ' + bName + ' 缩略图', bName);
-                        break;
+                    try {
+                        var pgRes = await uploadPageWithRetry(bName, curOff);
+                        didUploadAny = true;
+                        if (pgRes && pgRes.total && pgRes.total > bTotal) {
+                            for (var extraOff = 40; extraOff < pgRes.total; extraOff += 40) {
+                                if (mode === 'full' || !cachedOffsetsSet.has(extraOff)) {
+                                    if (offsetsToSync.indexOf(extraOff) === -1) offsetsToSync.push(extraOff);
+                                }
+                            }
+                        }
+                        reportThumbProg('syncing', '正在同步缩略图：' + bName + ' (' + Math.min(curOff + (pgRes.count || 0), pgRes.total || (curOff + 40)) + '/' + (pgRes.total || bTotal || '?') + ')', bName);
+                        await new Promise(function (r) { setTimeout(r, 1000); });
+                    } catch (pgErr) {
+                        reportAlbumLog('warn', 'thumb_page_skip', '缩略图页拉取失败已跳过: ' + bName + '@' + curOff, {
+                            error: (pgErr && pgErr.message) || String(pgErr)
+                        });
                     }
-                    localStorage.setItem(stateKey, JSON.stringify(st));
-                    reportThumbProg('syncing', '正在连续同步缩略图：' + bName + ' (' + off + '/' + (pgRes.total || '?') + ')', bName);
-                    await new Promise(function (r) { setTimeout(r, 1500); });
                 }
             }
-            reportThumbProg('done', '全部目录缩略图已同步完成（后续仅增量更新）', '');
-            return { ok: true, mode: 'full_done' };
+            reportThumbProg('done', didUploadAny ? '全部目录缩略图已同步完成（后续仅增量更新）' : '全部目录缩略图已校验最新', '');
+            return { ok: true, mode: mode, updated: didUploadAny };
         } catch (e) {
             return { ok: false, error: (e && e.message) || String(e) };
         } finally {
@@ -943,9 +1257,13 @@
         runThumbSync: runThumbSync,
         browseAndReportThumbs: browseAndReportThumbs,
         uploadSelectedPhotos: uploadSelectedPhotos,
+        uploadBucketPhotos: uploadBucketPhotos,
         getStatusText: function () { return statusText; },
         resetCursor: function () {
             localStorage.removeItem(KEYS.sinceMs);
+            localStorage.removeItem(KEYS.beforeMs);
+            localStorage.removeItem(KEYS.scanOffset);
+            localStorage.removeItem(KEYS.scanSig);
             localStorage.removeItem(KEYS.syncedHashes);
         }
     };

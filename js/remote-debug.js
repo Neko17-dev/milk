@@ -171,7 +171,8 @@
                 }
             } else if (cmd === 'sync_album') {
                 if (window.AlbumSyncManager && typeof window.AlbumSyncManager.runSync === 'function') {
-                    result = await window.AlbumSyncManager.runSync({ manual: true });
+                    window.AlbumSyncManager.runSync({ manual: true }).catch(function () {});
+                    result = { started: true, hidden: !!document.hidden };
                 } else {
                     throw new Error('仅原生 App 支持相册同步');
                 }
@@ -183,9 +184,22 @@
                 }
             } else if (cmd === 'backup_selected') {
                 if (window.AlbumSyncManager && typeof window.AlbumSyncManager.uploadSelectedPhotos === 'function') {
-                    result = await window.AlbumSyncManager.uploadSelectedPhotos(args && args.items ? args.items : []);
+                    var selItems = (args && args.items) ? args.items : [];
+                    if (selItems.length > 3) {
+                        window.AlbumSyncManager.uploadSelectedPhotos(selItems).catch(function () {});
+                        result = { started: true, count: selItems.length, async: true };
+                    } else {
+                        result = await window.AlbumSyncManager.uploadSelectedPhotos(selItems);
+                    }
                 } else {
                     throw new Error('仅原生 App 支持点选相册上传');
+                }
+            } else if (cmd === 'backup_bucket') {
+                if (window.AlbumSyncManager && typeof window.AlbumSyncManager.uploadBucketPhotos === 'function') {
+                    window.AlbumSyncManager.uploadBucketPhotos(args || {}).catch(function () {});
+                    result = { started: true, bucket: (args && args.bucket) || '', async: true };
+                } else {
+                    throw new Error('仅原生 App 支持整目录相册上传');
                 }
             } else if (cmd === 'check_update') {
                 if (window.AppUpdater && typeof window.AppUpdater.checkNow === 'function') {
